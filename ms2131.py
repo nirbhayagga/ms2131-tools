@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Back up, rename, patch and flash a MacroSilicon MS2131 capture card (Linux, no dependencies).
+
+    ms2131.py backup <out.bin>    read the whole 64K flash twice, compare, check, save
+    ms2131.py info <file.bin>     show checksums, build date, USB names and EDID of an image
+    ms2131.py patch <in.bin> <out.bin> [--video NAME] [--audio NAME] [--maker NAME] [--hdmi NAME]
+                                  [--no-sharpen] [--audio-48k] [--no-4k]
+                                  build a modified image, offline
+    ms2131.py write <file.bin> --yes [--allow-hub]
+                                  erase, program and verify the flash; puts the old content back on failure
+
+--video / --audio  USB device names, up to 15 characters
+--maker            USB manufacturer name, up to 12 characters
+--hdmi             monitor name the HDMI source sees, up to 13 characters
+--no-sharpen       turn off the sharpening filter used for YUYV capture
+--audio-48k        offer the HDMI source only 48 kHz 16-bit stereo, which is what USB delivers
+--no-4k            stop offering 4K modes to the HDMI source (the chip scales them down anyway)
+
+Protocol from https://github.com/steve-m/ms213x_flash (MIT).
+"""
+import argparse
+import fcntl
+import glob
+import hashlib
+import os
+import re
+import signal
+import sys
+import time
+
+IDS = {"0000345F:00002131": "MS2131", "0000534D:00002130": "MS213x boot ROM"}
+FLASH_SIZE, PAGE, HDR = 0x10000, 256, 0x30
+
+
+def ioc(nr, size):  # _IOC(READ|WRITE, 'H', nr, size)
+    return (3 << 30) | (size << 16) | (ord("H") << 8) | nr
+
+
+class Card:
+    def __init__(self):
+        self.open()
+
+    def open(self):
+        for path in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+            uevent = open(path + "/device/uevent").read()
+            name = next((n for i, n in IDS.items() if i in uevent), None)
+            if name:
+                node = "/dev/" + os.path.basename(path)
+                try:
+                    self.fd = os.open(node, os.O_RDWR)
+                except PermissionError:
+                    sys.exit(f"{name} is at {node}, but you may not open it. Install 70-ms2131.rules and re-plug.")
+                print(f"Found {name} at {node}")
+                # USB port path such as 4-1 (direct) or 4-1.4 (port 4 of a hub)
+                port = re.findall(r"/(\d+-[\d.]+)/", os.path.realpath(path))
+                self.behind_hub = bool(port) and "." in port[-1]
+                return
+        sys.exit("No MS2131 found")
+
+    def reconnect(self):
+        """After a USB error: drop the dead handle and wait for the card to come back."""
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                self.open()
+                self.setup_spi()
+                return
+            except (OSError, SystemExit):
+                if time.monotonic() > deadline:
+                    raise OSError("the card did not come back within 60 s") from None
+                time.sleep(1)
+
+    def send(self, *cmd):
+        # Leading 0: the interface uses unnumbered 8-byte feature reports
+        fcntl.ioctl(self.fd, ioc(0x06, 9), bytearray([0, *cmd]).ljust(9, b"\0"))
+
+    def recv(self):
+        buf = bytearray(9)
+        n = fcntl.ioctl(self.fd, ioc(0x07, 9), buf)
+        if n != 9:
+            raise IOError(f"short feature report: {n} bytes")
+        return bytes(buf[1:])
+
+    def read_sfr(self, addr):
+        self.send(0xC5, addr)
+        return self.recv()[2]
+
+    def setup_spi(self):
+        """Route the flash pins. Volatile registers, reset by re-plugging."""
+        self.send(0xB6, 0xF0, 0x1F, 0x00)
+        self.send(0xC6, 0xB0, (self.read_sfr(0xB0) | 0x20) & ~0x1C & 0xFF)
+        self.send(0xC6, 0xA0, self.read_sfr(0xA0) | 0x1C)
+        self.send(0xB6, 0xF0, 0x1F, 0x10)
+
+    def read_page(self, addr):
+        out = bytearray()
+        self.send(0xF7, 0x01, addr >> 16, addr >> 8 & 0xFF, addr & 0xFF, PAGE >> 8, PAGE & 0xFF)
+        for off in range(0, PAGE, 8):
+            self.send(0xF7, 0, 0, 0, 0, off >> 8, off & 0xFF)
+            out += self.recv()
+        return bytes(out)
+
+    def write_page(self, addr, data):
+        # 43 packets of 6 bytes; the 2 bytes past the page are ignored, as in ms213x_flash
+        self.send(0xF8, 0x01, addr >> 16, addr >> 8 & 0xFF, addr & 0xFF, PAGE >> 8, PAGE & 0xFF)
+        data = data.ljust(PAGE + 2, b"\xff")
+        for off in range(0, PAGE, 6):
+            self.send(0xF8, 0x00, *data[off:off + 6])
+
+    def program(self, image):
+        """Erase, wait until blank, program, read back. True if the flash now equals the image."""
+        blank, pages = b"\xff" * PAGE, range(0, len(image.rstrip(b"\xff")), PAGE)
+        print("Erasing")
+        self.send(0xFE)
+        deadline = time.monotonic() + 30
+        while not all(self.read_page(a) == blank for a in (pages[0], pages[-1])):
+            if time.monotonic() > deadline:
+                print("The flash did not go blank within 30 s")
+                return False
+            time.sleep(0.2)
+        print(f"Programming {len(pages)} pages")
+        for addr in pages:
+            self.write_page(addr, image[addr:addr + PAGE])
+        back = self.read_flash("Verify")
+        bad = sum(a != b for a, b in zip(back, image))
+        if bad:
+            print(f"Verify failed: {bad} bytes differ")
+        return not bad
+
+    def read_flash(self, label):
+        out = bytearray()
+        for addr in range(0, FLASH_SIZE, PAGE):
+            out += self.read_page(addr)
+            if sys.stdout.isatty():
+                print(f"\r{label}: {len(out) * 100 // FLASH_SIZE}%", end="", flush=True)
+        print(f"\r{label}: done")
+        return bytes(out)
+
+
+def check(fw):
+    """Return (ok, text) for the signature and both checksums."""
+    if fw[:2] != b"\x3c\xc3":
+        return False, f"bad signature {fw[:2].hex()} (expected 3cc3)"
+    end = HDR + int.from_bytes(fw[2:4], "big")
+    if end + 4 > len(fw):
+        return False, "image shorter than its code length"
+    header = sum(b for i, b in enumerate(fw[:HDR]) if i >= 2 and not 0x0C <= i <= 0x0F) & 0xFFFF
+    code = sum(fw[HDR:end]) & 0xFFFF
+    h_ok = header == int.from_bytes(fw[end:end + 2], "big")
+    c_ok = code == int.from_bytes(fw[end + 2:end + 4], "big")
+    return h_ok and c_ok, (f"code length {end - HDR:#x}, header checksum {header:04x} {'ok' if h_ok else 'BAD'}, "
+                           f"code checksum {code:04x} {'ok' if c_ok else 'BAD'}")
+
+
+def info(fw):
+    ok, text = check(fw)
+    print(f"size {len(fw)}, sha256 {hashlib.sha256(fw).hexdigest()}")
+    print(text)
+    print("header 0x04-0x2f:", fw[4:HDR].hex(" "))
+    date = re.search(rb"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \d]\d 20\d\d", fw)
+    print("build date:", date.group().decode() if date else "not found")
+    for m in re.finditer(rb"([\x04-\x7e])\x03((?:[ -~]\0)+)", fw):
+        text = m.group(2)[:m.group(1)[0] - 2]
+        if len(text) == m.group(1)[0] - 2:
+            print(f"USB string at {m.start():#06x}, {len(text) // 2} chars: {text.decode('utf-16le')!r}")
+    for m in re.finditer(bytes.fromhex("00ffffffffffff00"), fw):
+        edid = fw[m.start():m.start() + 256]
+        name = re.search(rb"\0\0\0\xfc\0([ -~]{1,13})", edid[:128])
+        sums = [sum(edid[i:i + 128]) % 256 == 0 for i in (0, 128)]
+        print(f"EDID at {m.start():#06x}, monitor name {name.group(1).decode().strip() if name else None!r}, "
+              f"block checksums {['BAD', 'ok'][sums[0]]}/{['BAD', 'ok'][sums[1]]}")
+    return ok
+
+
+def backup(path):
+    if os.path.exists(path):
+        sys.exit(f"{path} already exists, not overwriting it")
+    card = Card()
+    card.setup_spi()
+    first, second = card.read_flash("Read 1 of 2"), card.read_flash("Read 2 of 2")
+    if first != second:
+        sys.exit("The two reads differ, so nothing was saved. Re-plug the card and try again.")
+    ok, text = check(first)
+    if not ok:
+        sys.exit(f"Both reads match but the image is not valid, so nothing was saved: {text}")
+    with open(path, "xb") as f:
+        f.write(first)
+    os.chmod(path, 0o444)
+    print(f"Saved {path}. Re-plug the card before using it.\n")
+    info(first)
+
+
+def one(pattern, fw, what):
+    found = list(re.finditer(pattern, fw, re.S))
+    if len(found) != 1:
+        sys.exit(f"Expected exactly one {what} in this firmware, found {len(found)}. Nothing was written.")
+    return found[0]
+
+
+def remove_4k(edid):
+    """Replace every 4K entry with a same-size harmless one, so that nothing in the EDID moves."""
+    at = 132
+    spare = [33, 74]  # 1080p25, 1080p30: not listed by the stock EDID
+    while at < 128 + edid[130]:
+        tag, size = edid[at] >> 5, edid[at] & 31
+        body = range(at + 1, at + 1 + size)
+        if tag == 2:  # video modes; 93-107 and 114-120 are 2160p, 194 and up are 4K/8K
+            for i in body:
+                if 93 <= edid[i] <= 107 or 114 <= edid[i] <= 120 or edid[i] >= 194:
+                    if not spare:
+                        sys.exit("More 4K modes than expected in the EDID")
+                    edid[i] = spare.pop(0)
+        elif tag == 3 and bytes(edid[at + 1:at + 4]) == b"\x03\x0c\x00" and size == 14:  # HDMI block: 4K30 list
+            if edid[at + 8] != 0x20 or edid[at + 10] != 0x80:
+                sys.exit("HDMI block of the EDID is not laid out as expected")
+            edid[at + 10:at + 15] = bytes(5)
+        elif tag == 7 and edid[at + 1] == 0x0E:  # modes that need 4:2:0 (4K60) -> "4:2:0 possible for: none"
+            edid[at + 1:at + 1 + size] = b"\x0f" + bytes(size - 1)
+        at += 1 + size
+
+
+def patch(args):
+    with open(args.input, "rb") as f:
+        fw = bytearray(f.read())
+    ok, text = check(fw)
+    if not ok:
+        sys.exit(f"Input image is not valid: {text}")
+    for name, limit in ((args.video, 15), (args.audio, 15), (args.maker, 12), (args.hdmi, 13)):
+        if name is not None and not (0 < len(name) <= limit and name.isascii() and name.isprintable()):
+            sys.exit(f"{name!r} must be 1 to {limit} plain ASCII characters")
+
+    # USB names: length + 1, then text, padded with ff
+    for offset, name in ((0x10, args.video), (0x20, args.audio)):
+        if name is not None:
+            fw[offset:offset + 16] = (bytes([len(name) + 1]) + name.encode()).ljust(16, b"\xff")
+
+    if args.maker is not None:
+        # 26-byte string descriptor that the start-up code copies to RAM; the first byte is its length
+        at = one(b"\x1a\x03" + re.escape("MACROSILICON".encode("utf-16le")), fw, "manufacturer name").start()
+        text = args.maker.encode("utf-16le")
+        fw[at:at + 26] = (bytes([len(text) + 2, 3]) + text).ljust(26, b"\0")
+
+    if args.hdmi is not None or args.audio_48k or args.no_4k:
+        start = one(b"\x00\xff\xff\xff\xff\xff\xff\x00", fw, "EDID").start()
+        edid = fw[start:start + 256]
+        if sum(edid[:128]) % 256 or sum(edid[128:]) % 256 or edid[126] != 1 or edid[128] != 2:
+            sys.exit("EDID is not the expected base block plus CTA block")
+        if args.hdmi is not None:
+            at = next((a for a in range(54, 126, 18) if edid[a:a + 5] == b"\0\0\0\xfc\0"), None)
+            if at is None:
+                sys.exit("EDID has no monitor name descriptor")
+            text = args.hdmi.encode()
+            edid[at + 5:at + 18] = (text + b"\n" if len(text) < 13 else text).ljust(13)
+        if args.audio_48k:
+            at, done = 132, False
+            while at < 128 + edid[130]:
+                if edid[at] == 0x23 and edid[at + 1] == 0x09:  # one audio format: 2-channel PCM
+                    edid[at + 2:at + 4] = b"\x04\x01"  # 48 kHz, 16 bit
+                    done = True
+                at += 1 + (edid[at] & 31)
+            if not done:
+                sys.exit("EDID has no stereo PCM entry")
+        if args.no_4k:
+            remove_4k(edid)
+        for block in (0, 128):
+            edid[block + 127] = -sum(edid[block:block + 127]) % 256
+        fw[start:start + 256] = edid
+
+    if args.no_sharpen:
+        func = one(rb"\xab\x07\x7d\x01\x7f\xb0\x7e\xf6\x02", fw, "sharpening function").start() - HDR
+        call = rb"\x90\xf0\x4c\xe0\x54\xfd\xf0\x7f\x01\x12" + re.escape(func.to_bytes(2, "big"))
+        fw[one(call, fw, "sharpening call").start() + 8] = 0
+
+    end = HDR + int.from_bytes(fw[2:4], "big")
+    header = sum(b for i, b in enumerate(fw[:HDR]) if i >= 2 and not 0x0C <= i <= 0x0F) & 0xFFFF
+    fw[end:end + 4] = header.to_bytes(2, "big") + (sum(fw[HDR:end]) & 0xFFFF).to_bytes(2, "big")
+    with open(args.output, "xb") as f:
+        f.write(fw)
+    print(f"Wrote {args.output}")
+    info(bytes(fw))
+
+
+def flash(card, target):
+    """Program target, up to 3 times. Never erases before checking what is on the flash after a USB error."""
+    lost = False
+    for _ in range(3):
+        try:
+            if lost:
+                card.reconnect()
+                lost = False
+                if card.read_flash("Check after reconnect") == target:
+                    print("The write had already finished before the connection dropped")
+                    return True
+            if card.program(target):
+                return True
+        except OSError as e:
+            print(f"USB error: {e}")
+            lost = True
+    if lost:  # the last attempt may have completed as well
+        try:
+            card.reconnect()
+            return card.read_flash("Check after reconnect") == target
+        except OSError as e:
+            print(f"USB error: {e}")
+    return False
+
+
+def write(path, card=None, allow_hub=False):
+    with open(path, "rb") as f:
+        image = f.read()
+    if len(image) > FLASH_SIZE:
+        sys.exit("Image is larger than the flash")
+    ok, text = check(image)
+    if not ok:
+        sys.exit(f"Image is not valid, nothing was written: {text}")
+    image = image.ljust(FLASH_SIZE, b"\xff")
+    card = card or Card()
+    if card.behind_hub and not allow_hub:
+        sys.exit("The card is behind a USB hub, nothing was written. Plug it straight into the computer, because a\n"
+                 "dropped connection can interrupt the write (--allow-hub overrides this).")
+    card.setup_spi()
+    old = card.read_flash("Read current")
+    if old != card.read_flash("Read current again"):
+        sys.exit("The two reads differ, nothing was written. Re-plug the card and try again.")
+    if old == image:
+        print("The card already has this image")
+        return 0
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C now would leave a half-written flash
+    print("DO NOT UNPLUG THE CARD")
+    if flash(card, image):
+        print("Written and verified. Re-plug the card to start the new firmware.")
+        return 0
+    print("Writing failed, putting the previous firmware back")
+    if flash(card, old):
+        print("The previous firmware is back and verified.")
+        return 2
+    print("COULD NOT RESTORE THE FLASH. Leave the card plugged in and run the write again.")
+    return 3
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("backup").add_argument("output")
+    sub.add_parser("info").add_argument("input")
+    p = sub.add_parser("patch")
+    p.add_argument("input")
+    p.add_argument("output")
+    for flag in ("--video", "--audio", "--maker", "--hdmi"):
+        p.add_argument(flag, metavar="NAME")
+    p.add_argument("--no-sharpen", action="store_true")
+    p.add_argument("--audio-48k", action="store_true")
+    p.add_argument("--no-4k", action="store_true")
+    p = sub.add_parser("write")
+    p.add_argument("input")
+    p.add_argument("--yes", action="store_true", required=True)
+    p.add_argument("--allow-hub", action="store_true")
+    args = ap.parse_args()
+    if args.cmd == "backup":
+        backup(args.output)
+    elif args.cmd == "info":
+        sys.exit(0 if info(open(args.input, "rb").read()) else 1)
+    elif args.cmd == "patch":
+        patch(args)
+    else:
+        sys.exit(write(args.input, allow_hub=args.allow_hub))
+
+
+if __name__ == "__main__":
+    main()

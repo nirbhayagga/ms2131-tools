@@ -1,0 +1,6 @@
+# MacroSilicon MS2131 HDMI capture card: let the logged-in user open its HID control interface
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="345f", ATTRS{idProduct}=="2131", TAG+="uaccess"
+# Same chip family in boot-ROM mode (blank or bad flash), needed for recovery
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="534d", ATTRS{idProduct}=="2130", TAG+="uaccess"
+# Stable path for the video device: /dev/capture
+SUBSYSTEM=="video4linux", ATTRS{idVendor}=="345f", ATTRS{idProduct}=="2131", ATTR{index}=="0", SYMLINK+="capture"
