@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Low-latency window with the capture card's picture and sound (needs ffplay; sound needs PipeWire).
+
+    capture-view [--size 1920x1080] [--fps 60] [--mjpeg] [--mute] [--fullscreen]
+
+Close the window or press q to quit, f for fullscreen.
+"""
+import argparse
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+USB_ID = ("345f", "2131")
+
+
+def usb_id(path):
+    """USB vendor and product of the device that owns a sysfs node."""
+    path = os.path.realpath(path)
+    while path != "/":
+        if os.path.exists(path + "/idVendor"):
+            return tuple(open(f"{path}/{name}").read().strip() for name in ("idVendor", "idProduct"))
+        path = os.path.dirname(path)
+
+
+def video_node():
+    for path in sorted(glob.glob("/sys/class/video4linux/video*")):
+        if usb_id(path) == USB_ID and open(path + "/index").read().strip() == "0":
+            return "/dev/" + os.path.basename(path)
+    sys.exit("No MS2131 capture card found")
+
+
+def audio_source():
+    """PipeWire name of the card's audio input, or None."""
+    cards = {path.rsplit("card", 1)[1] for path in glob.glob("/sys/class/sound/card*") if usb_id(path) == USB_ID}
+    try:
+        objects = json.loads(subprocess.run(["pw-dump"], capture_output=True, check=True).stdout)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return None
+    for obj in objects:
+        props = (obj.get("info") or {}).get("props") or {}
+        card = props.get("api.alsa.pcm.card", props.get("alsa.card"))
+        if props.get("media.class") == "Audio/Source" and str(card) in cards:
+            return props["node.name"]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--size", default="1920x1080")
+    ap.add_argument("--fps", default="60")
+    ap.add_argument("--mjpeg", action="store_true", help="compressed video instead of YUYV")
+    ap.add_argument("--mute", action="store_true", help="picture only")
+    ap.add_argument("--fullscreen", action="store_true")
+    args = ap.parse_args()
+    if not shutil.which("ffplay"):
+        sys.exit("ffplay is not installed (it comes with ffmpeg)")
+
+    sound = None
+    if not args.mute:
+        source = audio_source()
+        if source and shutil.which("pw-loopback"):
+            sound = subprocess.Popen(["pw-loopback", "--latency", "20", "--name", "capture-view",
+                                      "--capture-props", json.dumps({"target.object": source, "node.dont-reconnect": True})])
+        else:
+            print("No PipeWire audio input found for the card, showing the picture only")
+    cmd = ["ffplay", "-hide_banner", "-loglevel", "warning", "-window_title", "Capture", "-fflags", "nobuffer",
+           "-flags", "low_delay", "-framedrop", "-f", "v4l2", "-input_format", "mjpeg" if args.mjpeg else "yuyv422",
+           "-video_size", args.size, "-framerate", args.fps, *(["-fs"] if args.fullscreen else []), video_node()]
+    try:
+        return subprocess.run(cmd).returncode
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if sound:
+            sound.terminate()
+            sound.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
