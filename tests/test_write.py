@@ -1,0 +1,127 @@
+"""Simulated-card tests for the write path. Needs no hardware and no vendor firmware."""
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import ms2131  # noqa: E402
+
+
+def image(seed):
+    code = bytes((i * seed + (i >> 8)) % 255 for i in range(0xF915))
+    head = bytearray(b"\x3c\xc3\xf9\x15".ljust(0x30, b"\xff"))
+    h = sum(b for i, b in enumerate(head) if i >= 2 and not 0x0C <= i <= 0x0F) & 0xFFFF
+    return (bytes(head) + code + h.to_bytes(2, "big") + (sum(code) & 0xFFFF).to_bytes(2, "big")).ljust(65536, b"\xff")
+
+
+OLD, NEW = image(7), image(11)
+
+
+class Sim(ms2131.Card):
+    """Emulates the flash commands. Programming can only clear bits, like real NOR flash."""
+
+    def __init__(self, bad_pages=0, drop_at=None, drop_in_verify=False, comes_back=True, dead_erase=False, hub=False):
+        self.flash, self.behind_hub, self.erases, self.alive = bytearray(OLD), hub, 0, True
+        self.bad_pages, self.drop_at, self.drop_in_verify = bad_pages, drop_at, drop_in_verify
+        self.comes_back, self.dead_erase = comes_back, dead_erase
+        self.reply, self.buf, self.w, self.programmed = bytes(8), bytes(256), None, False
+        self.fd = -1
+
+    def open(self):
+        if not self.comes_back:
+            raise OSError("gone")
+        self.alive = True
+
+    def send(self, *cmd):
+        if not self.alive:
+            raise OSError("dead handle")
+        c = bytes(cmd).ljust(8, b"\0")
+        addr = int.from_bytes(c[2:5], "big")
+        if c[0] == 0xFE:
+            self.erases += 1
+            self.programmed = False
+            if not self.dead_erase:
+                self.flash[:] = b"\xff" * 65536
+        elif c[0] == 0xF7 and c[1]:
+            if self.drop_in_verify and self.programmed and addr == 0x2000:
+                self.drop_in_verify = self.alive = False
+                raise OSError("simulated drop")
+            self.buf = bytes(self.flash[addr:addr + 256])
+        elif c[0] == 0xF7:
+            off = int.from_bytes(c[5:7], "big")
+            self.reply = self.buf[off:off + 8]
+        elif c[0] == 0xF8 and c[1]:
+            if addr == self.drop_at:
+                self.drop_at, self.alive = None, False
+                raise OSError("simulated drop")
+            self.w, self.programmed = [addr, 0], True
+        elif c[0] == 0xF8:
+            for b in c[2:]:
+                if self.w[1] < 256:
+                    self.flash[self.w[0] + self.w[1]] &= b
+                    self.w[1] += 1
+            if self.bad_pages and self.w == [0x8000, 256]:
+                self.bad_pages -= 1
+                self.flash[0x8000] ^= 0xFF
+                self.w[1] = 257
+
+    def recv(self):
+        return self.reply
+
+
+class WriteTest(unittest.TestCase):
+    def run_write(self, sim, **kw):
+        clock = iter(range(0, 10**6, 5))
+        with tempfile.NamedTemporaryFile() as f, contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(ms2131.time, "sleep"), mock.patch.object(ms2131.signal, "signal"), \
+                mock.patch.object(ms2131.time, "monotonic", lambda: next(clock)):
+            f.write(NEW)
+            f.flush()
+            return ms2131.write(f.name, sim, **kw)
+
+    def check(self, sim, code, flash, erases):
+        self.assertEqual(self.run_write(sim), code)
+        self.assertEqual(bytes(sim.flash), flash)
+        self.assertEqual(sim.erases, erases)
+
+    def test_clean(self):
+        self.check(Sim(), 0, NEW, 1)
+
+    def test_bad_page_is_retried(self):
+        self.check(Sim(bad_pages=1), 0, NEW, 2)
+
+    def test_three_failures_restore_old(self):
+        self.check(Sim(bad_pages=3), 2, OLD, 4)
+
+    def test_drop_while_programming(self):
+        self.check(Sim(drop_at=0x4000), 0, NEW, 2)
+
+    def test_drop_during_verify_does_not_erase_a_good_flash(self):
+        # Happened on the first real flash, behind a USB hub
+        self.check(Sim(drop_in_verify=True), 0, NEW, 1)
+
+    def test_card_never_returns(self):
+        sim = Sim(drop_at=0x4000, comes_back=False)
+        self.assertEqual(self.run_write(sim), 3)
+        self.assertEqual(sim.erases, 1)
+
+    def test_erase_does_nothing(self):
+        # The old firmware is untouched; the restore step notices only by trying, so just require no corruption
+        sim = Sim(dead_erase=True)
+        self.assertNotEqual(self.run_write(sim), 0)
+        self.assertEqual(bytes(sim.flash), OLD)
+
+    def test_hub_is_refused(self):
+        sim = Sim(hub=True)
+        with self.assertRaises(SystemExit):
+            self.run_write(sim)
+        self.assertEqual(sim.erases, 0)
+        self.assertEqual(self.run_write(sim, allow_hub=True), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
