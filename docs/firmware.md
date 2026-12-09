@@ -50,3 +50,48 @@ Unnumbered 8-byte feature reports on interface 4.
 | Erase the whole flash | `fe` |
 
 The running firmware stays in RAM, so the card keeps working after an erase until it loses power.
+
+One command takes about 6.5 ms. During a 1440p capture with the patch below, a command also makes the output slip by
+about 3.7 ms, which shows as a tear line until the genlock has pulled it back.
+
+## Real 1440p (`patch_1440p.py`)
+
+The method is described in
+[ms2131-1440p-firmware](https://github.com/danilobreda/ms2131-1440p-firmware/blob/main/docs/details.md). This part lists
+what belongs to this build and what was found on top of it.
+
+| What | ROM address |
+|---|---|
+| Last call of the main loop, now calls the new routine | `0x540f` (target `0xe1a5`) |
+| Output watchdog, skipped while the single buffer is active | `0xa12a` |
+| 2560x1440 output timing record | `0x2b49` (RAM copy at XDATA `0x2126`) |
+| New routine | `0xf915`, 643 bytes |
+
+| XDATA | Content |
+|---|---|
+| `0x1bfb`, `0x1c21` | size of the HDMI input and of the USB output: width, height, big-endian |
+| `0x5c00`-`0x5c0f` | genlock state (unused by the factory firmware) |
+| `0xd121`-`0xd124` | memory PLL: 180 MHz from the factory, 210 MHz with the patch |
+| `0xf601` | `4b` = columns pass a half-pixel filter, `48` = filter off |
+| `0xf609` | `03` = rows 1:1, otherwise neighbouring rows are mixed |
+| `0xf622`, `0xf624` | output line length and lines per frame, little-endian; `0xf620` = 1 applies them |
+| `0xf62e`, `0xf63a`, `0xf646` | first and last + 1 column of the picture inside the line (three copies) |
+
+**Memory clock.** A still pattern was clean at 210, 204 and 199.5 MHz and corrupt at 198 MHz.
+
+**Line length.** One buffer is written 60 times and read 30 times per second, so the writer overtakes the reader once
+per frame. That is invisible only while it happens between two pictures. Shorter lines leave more time there: 1.3 ms
+with 2671 x 1499, 1.75 ms with 2633 x 1520 (clocks per line x lines, 120 MHz). To make the lines that short, the picture
+has to start earlier in the line: column 60 instead of 100. Two limits showed up:
+
+- 2593 clocks per line gave wrong pixels.
+- With 2633 (odd) the picture was one pixel too far right in about half of the starts. 2634 and 2636 never did that.
+
+The patch uses 2636 x 1518, which is 29.989 fps and lies between half of 59.94 and half of 60 Hz.
+
+**Corrections.** The genlock makes frames 2 to 16 lines longer or shorter, depending on the error. With 2 lines only, it
+needed 10 seconds and more to settle at 60.00 Hz; now it takes about one.
+
+**When to write them.** `0xf1ac` changes at the end of the picture, and the frame ends `lines - 1450` lines later. If a
+smaller line count is written when the line counter is already past it, the counter runs on to 65536 and the stream
+freezes for 1.46 s. The patch waits 30 main-loop passes (about 4.3 ms), which is well inside the next picture.

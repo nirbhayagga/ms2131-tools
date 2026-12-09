@@ -7,6 +7,7 @@ Linux, Python 3, no packages to install.
 - Turn off the sharpening filter the chip applies to YUYV video
 - Offer the source only 48 kHz 16-bit stereo, which is what the card delivers over USB
 - Stop offering 4K modes
+- Capture real 2560x1440 at 30 fps instead of an enlarged 1920x1080 picture (experimental, one firmware build)
 - `capture-view`: a low-latency window with picture and sound, without OBS
 
 **Flashing can brick the card.** This was developed on one card with one firmware build (`Mar 05 2025`). The patcher
@@ -54,6 +55,31 @@ cannot finish. If the USB connection drops, it waits for the card and checks the
 `./capture-view` plays the card's sound through the default output; add `--mute` for picture only. `--help` lists the
 other options. It needs `ffplay`, and PipeWire for sound.
 
+## Real 1440p at 30 fps
+
+The factory firmware offers 2560x1440, but stores every picture as 1920x1080 and enlarges it. `patch_1440p.py` changes
+that for uncompressed (YUYV) video:
+
+```
+./patch_1440p.py new.bin new-1440p.bin
+./ms2131.py write new-1440p.bin --yes
+./capture-view --size 2560x1440 --fps 30
+```
+
+It only accepts firmware build `Mar 05 2025` (`./ms2131.py info original.bin` shows yours). Set the source to
+2560x1440 at 60 Hz and turn variable refresh rate off. All other modes, and MJPEG, use the factory settings.
+
+Results on one card:
+
+- A still test pattern arrived with every compared pixel right, in 30 of 30 starts.
+- Xbox Series S, 8 minutes of a game: 29.98 fps, no dropped frames.
+- A tear line shows for about the first second of a capture. After that there were three flickers of 0.3 s or less near
+  the bottom edge in 4 minutes.
+- Reading or writing the card with `ms2131.py` during a 1440p capture makes it tear for a second or two.
+
+**Extra risks:** this adds code that runs all the time, and it runs the card's memory at 210 instead of 180 MHz once
+1440p has been used. Captures of many hours have not been tested.
+
 ## How it works
 
 [docs/firmware.md](docs/firmware.md) has the firmware layout and the HID commands.
@@ -61,17 +87,20 @@ other options. It needs `ffplay`, and PipeWire for sound.
 ```
 python3 tests/test_write.py            # simulated card, no hardware needed
 python3 tests/test_patch.py
+python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator, about a minute
 ```
 
 ## Roadmap
 
 - Report the problems found in `ms213x_flash` upstream: it can erase the flash without having saved a backup, carries
   on after a failed erase, and reports success after a failed verify
+- Report the 1440p findings (column filter, shorter lines, when to write corrections) to `ms2131-1440p-firmware`
 
 ## Credits
 
 The flash protocol comes from [steve-m/ms213x_flash](https://github.com/steve-m/ms213x_flash) (MIT). The sharpening
 switch was first described by [steve-m/ms2130_patcher](https://github.com/steve-m/ms2130_patcher) and
-[danilobreda/ms2131-1440p-firmware](https://github.com/danilobreda/ms2131-1440p-firmware).
+[danilobreda/ms2131-1440p-firmware](https://github.com/danilobreda/ms2131-1440p-firmware), which also found the way to
+real 1440p: `patch_1440p.py` is based on its method, genlock and assembler (MIT).
 
 No vendor firmware is included. Use your own backup.
