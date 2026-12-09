@@ -2,6 +2,7 @@ MIT License
 
 Copyright (c) 2026 Nirbhay Aggarwal
 Copyright (c) 2026 Steve Markgraf (flash protocol, from ms213x_flash)
+Copyright (c) 2026 Danilo Breda (1440p method, genlock and assembler, from ms2131-1440p-firmware)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
