@@ -99,9 +99,13 @@ python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator
 
 ## Roadmap
 
-- Report the problems found in `ms213x_flash` upstream: it can erase the flash without having saved a backup, carries
-  on after a failed erase, and reports success after a failed verify
-- Report the 1440p findings (column filter, shorter lines, when to write corrections) to `ms2131-1440p-firmware`
+- Real 1440p for other firmware builds. This needs someone with a card on that build to help test; open an issue if
+  that is you
+- Fewer tear flickers in real 1440p, from the short bursts that remain after the first second
+- Follow up on the reports upstream: [ms213x_flash#4](https://github.com/steve-m/ms213x_flash/issues/4) (serial
+  number lost on write, failed erase and verify reported as success) and
+  [ms2131-1440p-firmware#1](https://github.com/danilobreda/ms2131-1440p-firmware/issues/1) (column filter, shorter
+  lines, when to write corrections)
 
 ## Credits
 
