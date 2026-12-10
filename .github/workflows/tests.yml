@@ -1,0 +1,20 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Flash tool with a simulated card
+        run: python3 tests/test_write.py
+      - name: Patcher
+        run: python3 tests/test_patch.py
+      - name: 1440p routine in an 8051 emulator
+        run: python3 tests/test_1440p.py

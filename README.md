@@ -1,5 +1,7 @@
 # ms2131-tools
 
+[![tests](https://github.com/nirbhayagga/ms2131-tools/actions/workflows/tests.yml/badge.svg)](https://github.com/nirbhayagga/ms2131-tools/actions/workflows/tests.yml)
+
 Back up, rename and tune cheap USB 3 HDMI capture cards built on the **MacroSilicon MS2131** (`345f:2131`).
 Linux, Python 3, no packages to install.
 
