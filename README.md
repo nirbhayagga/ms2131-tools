@@ -12,6 +12,11 @@ Linux, Python 3, no packages to install.
 - Capture real 2560x1440 at 30 fps instead of an enlarged 1920x1080 picture (experimental, one firmware build)
 - `capture-view`: a low-latency window with picture and sound, without OBS
 
+![Crop of a 2560x1440 test pattern captured as YUYV, without and with the 1440p patch](docs/before-after.png)
+
+*Part of a 2560x1440 test pattern captured as YUYV, shown at 2x. Left: the same firmware without `patch_1440p.py`,
+where 1-pixel lines blur to grey. Right: with it, every pixel of the capture matches the source.*
+
 **Flashing can brick the card.** This was developed on one card with one firmware build (`Mar 05 2025`). The patcher
 looks for known code and data and refuses an image where it does not find exactly one match, but other builds are
 untested.
