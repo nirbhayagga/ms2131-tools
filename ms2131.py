@@ -322,9 +322,13 @@ def write(path, card=None, allow_hub=False):
     if card.behind_hub and not allow_hub:
         sys.exit("The card is behind a USB hub, nothing was written. Plug it straight into the computer, because a\n"
                  "dropped connection can interrupt the write (--allow-hub overrides this).")
-    card.setup_spi()
-    old = card.read_flash("Read current")
-    if old != card.read_flash("Read current again"):
+    try:
+        card.setup_spi()
+        old = card.read_flash("Read current")
+        same = old == card.read_flash("Read current again")
+    except OSError as e:
+        sys.exit(f"USB error while reading the card ({e}), nothing was written. Re-plug the card and try again.")
+    if not same:
         sys.exit("The two reads differ, nothing was written. Re-plug the card and try again.")
     if old == image:
         print("The card already has this image")

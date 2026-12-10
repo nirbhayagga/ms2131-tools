@@ -24,10 +24,11 @@ OLD, NEW = image(7), image(11)
 class Sim(ms2131.Card):
     """Emulates the flash commands. Programming can only clear bits, like real NOR flash."""
 
-    def __init__(self, bad_pages=0, drop_at=None, drop_in_verify=False, comes_back=True, dead_erase=False, hub=False):
+    def __init__(self, bad_pages=0, drop_at=None, drop_in_verify=False, comes_back=True, dead_erase=False, hub=False,
+                 drop_in_read=False):
         self.flash, self.behind_hub, self.erases, self.alive = bytearray(OLD), hub, 0, True
         self.bad_pages, self.drop_at, self.drop_in_verify = bad_pages, drop_at, drop_in_verify
-        self.comes_back, self.dead_erase = comes_back, dead_erase
+        self.comes_back, self.dead_erase, self.drop_in_read = comes_back, dead_erase, drop_in_read
         self.reply, self.buf, self.w, self.programmed = bytes(8), bytes(256), None, False
         self.fd = -1
 
@@ -47,6 +48,9 @@ class Sim(ms2131.Card):
             if not self.dead_erase:
                 self.flash[:] = b"\xff" * 65536
         elif c[0] == 0xF7 and c[1]:
+            if self.drop_in_read and not self.erases and addr == 0x8000:
+                self.drop_in_read = self.alive = False
+                raise TimeoutError(110, "Connection timed out")
             if self.drop_in_verify and self.programmed and addr == 0x2000:
                 self.drop_in_verify = self.alive = False
                 raise OSError("simulated drop")
@@ -114,6 +118,14 @@ class WriteTest(unittest.TestCase):
         sim = Sim(dead_erase=True)
         self.assertNotEqual(self.run_write(sim), 0)
         self.assertEqual(bytes(sim.flash), OLD)
+
+    def test_drop_before_writing_stops_cleanly(self):
+        # Happened on a real flash: the card reconnected during the reads before the erase
+        sim = Sim(drop_in_read=True)
+        with self.assertRaises(SystemExit) as e:
+            self.run_write(sim)
+        self.assertIn("nothing was written", str(e.exception.code))
+        self.assertEqual((sim.erases, bytes(sim.flash)), (0, OLD))
 
     def test_hub_is_refused(self):
         sim = Sim(hub=True)
