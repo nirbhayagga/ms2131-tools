@@ -2,6 +2,8 @@
 """Add real 2560x1440 capture at 30 fps to the MS2131 firmware build "Mar 05 2025" (code length 0xf915).
 
     patch_1440p.py <in.bin> <out.bin>
+    patch_1440p.py log              show the genlock log of the last 1440p capture (read it after the capture ends)
+    patch_1440p.py target <0-255>   change the target phase until the next capture starts (for calibration)
 
 The input is your own backup, or an image made from it with "ms2131.py patch". Other builds are refused.
 
@@ -13,9 +15,12 @@ only while the HDMI input and the USB capture are both 2560x1440 and the format 
   - sends one frame for every two input frames and keeps the tear line outside the picture (genlock).
 In every other mode the factory settings are put back. The memory clock stays at 210 MHz until the card loses power.
 
-Method, genlock and assembler from https://github.com/danilobreda/ms2131-1440p-firmware (MIT). Different here: the
-addresses, the filter, shorter lines with a longer pause between frames, corrections that grow with the error and are
-written later, and that all other modes keep the factory size limit. docs/firmware.md has the details.
+Method and assembler from https://github.com/danilobreda/ms2131-1440p-firmware (MIT). Different here: the addresses,
+the filter, shorter lines with a longer pause between frames, that all other modes keep the factory size limit, and the
+genlock: it takes input frames from the input frame counter (0xe346) and output frame starts from the 0xf620 flag
+(found by https://github.com/columna1/open-ms2130), writes the frame length right after a frame start, acts on a big
+error only when two readings in a row agree and then fixes it in one step, and keeps a small log. docs/firmware.md has
+the details.
 """
 import sys
 
@@ -30,16 +35,21 @@ IN_SIZE, OUT_SIZE = 0x1BFB, 0x1C21   # XDATA: active size of the HDMI input and 
 TIMING = 0x2B49               # ROM: start value of the 2560x1440 output timing record
 OLD_TIMING = bytes.fromhex("070db005dc0a0005a07b30177002f0003b00080003")
 NEW_TIMING = bytes.fromhex("070db005c80a0005a07b301770003c000a000a0005")   # 1480 lines, offsets 60/10, syncs 10/5
-G = 0x5C00                    # genlock state (unused XDATA RAM)
+G = 0x5C00                    # genlock state and log (XDATA RAM the firmware does not use)
 HT, VT = 2636, 1518           # 120 MHz / (2636 * 1518) = 29.989 fps, between 59.94/2 and 60/2. A long pause between frames
                               # leaves room to hide the tear. An odd HT can shift the picture by one pixel; 2593 is too short.
-GL_DEFAULTS = (117, 249, 0, 0, 1)    # passes per input frame, target phase (/256), dead band, unused, unused
-WRITE_DELAY = 30              # main-loop passes (~0.14 ms) from the end of a picture to the vtotal write. The frame ends VT - 1450
-                              # lines (~1.5 ms) after the picture; a shorter vtotal written in its last lines is missed by the
-                              # line counter, which then runs to 65536 and freezes the stream for 1.46 s.
-DEFAULTS = (0x00, 0x00, 0x00) + GL_DEFAULTS + (0x00, VT & 0xFF, 0x00, 0x00, VT & 0xFF, 0x00, VT & 0xFF)  # G+1..+15
-
-GL_STATE = (0xA7,) + DEFAULTS
+S_IN, S_CNT, S_P, S_TGT = G + 1, G + 3, G + 4, G + 5   # last input frame count, passes since it, passes per input
+                              # frame, target phase of the output frame start in 1/256 of an input frame
+S_FRAME, S_FLAG, S_SETTLE = G + 6, G + 8, G + 9        # output frames (16-bit), last reading was big, frames to wait
+S_LOGI = G + 10               # low byte of the next log entry; G+11..G+13 count the log codes 1..3
+LOG = G + 0x40                # 48 entries: output frame (16-bit), error (passes, signed), code
+P0, TARGET = 117, 26          # main-loop passes per input frame (tracked), and the target phase: 16..36 had no torn
+                              # frames on the tested card (12 some, 40 all), from a laptop at 2560x1440 60 Hz
+BIG, LATE_MAX = 5, 7          # errors from BIG passes on are big; late by up to LATE_MAX passes is fixed by a shorter frame
+GAIN_SMALL, GAIN_BIG = 3, 6   # lines per pass of error: about half the error, and the whole error (~6.5 lines per pass)
+SETTLE = 2                    # output frames to wait after a big correction (it may take effect one frame later)
+GL_STATE = (0xA7, 0, 0, 0, P0, TARGET, 0, 0, 0, 0, LOG & 0xFF, 0, 0, 0, 0, 0)    # G..G+15
+assert GAIN_BIG * LATE_MAX <= VT & 0xFF and GAIN_SMALL * (BIG - 1) <= VT & 0xFF   # shorter frames change only the low byte
 TABLE = [(0xF584, (0xFF, 0xFF, 0x1F)),                        # one frame buffer (f584-f586, f594-f596) ...
          (0xF594, (0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x05)),   # ... and 2560 pixels per line (f597-f59a)
          # f601: column filter off (factory 4b); f604/f606: width in/out; f609: rows 1:1; f60c/f60e: height in/out
@@ -173,124 +183,105 @@ def emit_mode(a):
 
 
 def emit_genlock(a):
-    """One genlock step per main-loop pass. Uses a, b, r0..r7, dptr. Exits to the original call target."""
+    """One genlock step per main-loop pass. Uses a, b, r0..r7, dptr. Exits to the original call target.
+
+    Input frames come from the input frame counter, output frame starts from the 0xf620 flag, which clears at every
+    output frame start once it is set. At each start the routine measures where it fell inside the input frame, in
+    main-loop passes, and writes the length of the next frame right away, while the line counter is near 0."""
     a.label("GL")
-    mov_dptr(a, G + 14)                                     # pending vtotal write: count down
-    a.emit(0xE0, 0x60, ("rel", "NOPEND"), 0x14, 0xF0, 0x70, ("rel", "NOPEND"))
-    mov_dptr(a, G + 15)
-    a.emit(0xE0)
-    mov_dptr(a, 0xF624)
-    a.emit(0xF0)                                            # vtotal low byte
-    mov_dptr(a, 0xF620)
-    a.emit(0x74, 0x01, 0xF0)                                # apply output timing
-    a.label("NOPEND")
-    mov_dptr(a, G + 3)                                      # CNT = passes since the last input edge
-    a.emit(0xE0, 0x04, 0x70, ("rel", "C1"), 0x14)           # saturates at 0xff
+    mov_dptr(a, S_CNT)                                      # CNT = passes since the last input frame, at most 255
+    a.emit(0xE0, 0x04, 0x70, ("rel", "C1"), 0x14)
     a.label("C1")
     a.emit(0xF0, 0xFF)                                      # r7 = CNT
-    mov_dptr(a, 0xE160)                                     # input frame edge = toggle of e160 bit 0
-    a.emit(0xE0, 0x54, 0x01, 0xFE)
-    mov_dptr(a, G + 1)
+    mov_dptr(a, 0xE344)                                     # reading the word's first byte latches the rest
+    a.emit(0xE0, 0xA3, 0xA3, 0xE0, 0xFE)                    # input frame counter (0xe346), low byte
+    mov_dptr(a, S_IN)
     a.emit(0xE0, 0x6E, 0x60, ("rel", "NOIN"))
-    a.emit(0xEE, 0xF0)
-    mov_dptr(a, G + 3)
+    a.emit(0xEE, 0xF0)                                      # a new input frame:
+    mov_dptr(a, S_CNT)
     a.emit(0xE4, 0xF0)                                      # CNT = 0
-    mov_dptr(a, G + 4)
+    mov_dptr(a, S_P)
     a.emit(0xE0, 0xFD)                                      # r5 = P
-    a.emit(0xC3, 0x13, 0xFC)                                # r4 = P/2
-    a.emit(0xED, 0xC3, 0x9C, 0xFB)                          # r3 = P - P/2 (no borrow: C = 0)
-    a.emit(0xEF, 0x9B, 0x40, ("rel", "IN0"))                # accept the interval only in P/2 .. 3P/2
-    a.emit(0xED, 0x2C, 0x50, ("rel", "HOK"), 0x74, 0xFF)
-    a.label("HOK")
-    a.emit(0xC3, 0x9F, 0x40, ("rel", "IN0"))
-    a.emit(0xEF, 0x9D, 0x60, ("rel", "IN0"))                # (C = 0 after the jc above)
-    a.emit(0x40, ("rel", "PDEC"))                           # track P by +-1
+    a.emit(0xEF, 0xC3, 0x9D, 0x60, ("rel", "IN0"))          # CNT - P; equal: P stays
+    a.emit(0x24, 32, 0xFE, 0xB4, 65, 0x00, 0x50, ("rel", "IN0"))  # more than 32 off (a stall): P stays
+    a.emit(0xEE, 0xB4, 32, 0x00, 0x40, ("rel", "PDEC"))     # otherwise track P by +-1
     a.emit(0x0D, 0x80, ("rel", "PST"))
     a.label("PDEC")
     a.emit(0x1D)
     a.label("PST")
-    mov_dptr(a, G + 4)
     a.emit(0xED, 0xF0)
     a.label("IN0")
-    a.emit(0x7F, 0x00)
+    a.emit(0x7F, 0x00)                                      # r7 = CNT = 0
     a.label("NOIN")
-    mov_dptr(a, 0xF1AC)                                     # output frame = change of f1ac
-    a.emit(0xE0, 0xFE)
-    mov_dptr(a, G + 2)
-    a.emit(0xE0, 0x6E, 0x70, ("rel", "OUT1"))
-    a.label("GEXIT")
+    mov_dptr(a, 0xF620)
+    a.emit(0xE0, 0x30, 0xE0, ("rel", "OUT"))                # flag cleared: an output frame has started
     a.emit(0x02, NEXT >> 8, NEXT & 0xFF)
-    a.label("INVN")
-    a.emit(0x02, ("abs", "NOM"))
-    a.label("INV")                                          # no valid reading this output frame:
-    mov_dptr(a, G + 12)                                     # keep the last decision while HOLD > 0,
-    a.emit(0xE0, 0x60, ("rel", "INVN"), 0x14, 0xF0, 0x80, ("rel", "GEXIT"))   # then nominal vtotal
-    a.label("OUT1")
-    a.emit(0xEE, 0xF0)
-    mov_dptr(a, G + 4)
+    a.label("OUT")
+    mov_dptr(a, S_FRAME)
+    a.emit(0xE0, 0x04, 0xF0, 0x70, ("rel", "FC1"), 0xA3, 0xE0, 0x04, 0xF0)
+    a.label("FC1")
+    mov_dptr(a, S_P)
     a.emit(0xE0, 0xFD)                                      # r5 = P
-    a.emit(0xEF, 0xC3, 0x9D, 0x40, ("rel", "DOK"))          # CNT < P: d = CNT
-    a.emit(0xFF, 0xED, 0x13)                                # r7 = CNT - P; a = P/2 (C = 0 here)
-    a.emit(0xD3, 0x9F, 0x40, ("rel", "INV"))                # CNT - P >= P/2 (also CNT saturated at 255)
-    a.label("DOK")
-    mov_dptr(a, G + 5)
-    a.emit(0xE0, 0x8D, 0xF0, 0xA4, 0xAC, 0xF0)              # r4 = target * P / 256 (mul: C = 0)
-    a.emit(0xEF, 0x13, 0xFF)                                # work in half passes
-    a.emit(0xEC, 0xC3, 0x13, 0xFC)
-    a.emit(0xED, 0xC3, 0x13, 0xFD)
-    a.emit(0xEF, 0xC3, 0x9C, 0xFB)                          # r3 = error
-    a.emit(0xED, 0xC3, 0x13, 0xFA)                          # wrap the error into -P/4 .. +P/4
-    a.emit(0xEB, 0x64, 0x80, 0xF9)
-    a.emit(0xEA, 0x24, 0x80, 0xF8)
-    a.emit(0xE8, 0xC3, 0x99, 0x50, ("rel", "W1"))
-    a.emit(0xEB, 0xC3, 0x9D, 0xFB, 0x80, ("rel", "W2"))
-    a.label("W1")
-    a.emit(0x74, 0x80, 0x9A, 0xF8)                          # (C = 0 after jnc; 0x80 - P/4 has no borrow)
-    a.emit(0xE9, 0x98, 0x50, ("rel", "W2"))
-    a.emit(0xEB, 0x2D, 0xFB)
-    a.label("W2")
-    mov_dptr(a, G + 11)
-    a.emit(0xE0, 0xF9)                                      # r1 = previous error (last valid reading)
-    a.emit(0xEB, 0xF0)                                      # last error = error
-    a.emit(0x69, 0x20, 0xE7, ("rel", "H0"))                 # signs differ: HOLD = 0
-    a.emit(0xEB, 0xC3, 0x99, 0x6B)                          # bit 7 = sign(err - prev) xor sign(err)
-    a.emit(0x20, 0xE7, ("rel", "HX"))                       # set: err is the one closer to zero
-    a.emit(0xE9, 0x80, ("rel", "HA"))                       # else prev
-    a.label("HX")
-    a.emit(0xEB)
-    a.label("HA")
-    a.emit(0x30, 0xE7, 0x02, 0xF4, 0x04)                    # a = min(|err|, |prev|)
-    a.emit(0x23, 0x23, 0x80, ("rel", "HS"))                 # HOLD = 4 * min
-    a.label("H0")
-    a.emit(0xE4)
-    a.label("HS")
-    a.emit(0xA3, 0xF0)                                      # G+12
-    a.emit(0x03, 0x03, 0x03, 0x54, 0x0E, 0x24, 0x02, 0xFC)  # r4 = correction: 2 lines + min/2, 16 at most (one byte of vtotal)
-    mov_dptr(a, G + 6)
-    a.emit(0xE0, 0xFA)                                      # r2 = dead band
-    a.emit(0xEB, 0x64, 0x80, 0xF9)
-    a.emit(0xEA, 0x24, 0x80, 0xC3, 0x99, 0x50, ("rel", "NL"))
-    mov_dptr(a, G + 13)
-    a.emit(0xE0, 0xC3, 0x9C, 0x80, ("rel", "SETV"))         # output late: shorter frames
-    a.label("NL")
-    a.emit(0x74, 0x80, 0x9A, 0xF8)                          # (C = 0 after jnc)
-    a.emit(0xE9, 0xC3, 0x98, 0x50, ("rel", "NOM"))
-    mov_dptr(a, G + 13)
-    a.emit(0xE0, 0x2C, 0x80, ("rel", "SETV"))               # output early: longer frames
+    a.emit(0xEF, 0xB4, 0xFF, ("rel", "PV"))                 # no input frame for 255 passes: log, nominal length
+    a.emit(0x74, 3, 0x12, ("abs", "LOG"), 0x02, ("abs", "NOM"))
+    a.label("PV")
+    a.emit(0xC3)
+    a.label("MODL")
+    a.emit(0x9D, 0x50, ("rel", "MODL"), 0x2D, 0xFF)         # r7 = d = CNT mod P
+    mov_dptr(a, S_TGT)
+    a.emit(0xE0, 0x8D, 0xF0, 0xA4)                          # b = t = target * P / 256
+    a.emit(0xED, 0xC3, 0x13, 0xFB)                          # r3 = P/2
+    a.emit(0xEF, 0xC3, 0x95, 0xF0, 0xFC, 0x40, ("rel", "NEG"))   # r4 = d - t
+    a.emit(0xEB, 0xC3, 0x9C, 0x50, ("rel", "WOK"))          # late by more than P/2:
+    a.emit(0xEC, 0xC3, 0x9D, 0xFC, 0x80, ("rel", "WOK"))    #   early by P - error instead
+    a.label("NEG")
+    a.emit(0xEC, 0x2B, 0x40, ("rel", "WOK"))                # early by more than P/2:
+    a.emit(0xEC, 0x2D, 0xFC)                                #   late by P - |error| instead
+    a.label("WOK")                                          # r4 = error in passes, positive = output late
+    mov_dptr(a, S_SETTLE)
+    a.emit(0xE0, 0x60, ("rel", "NS"), 0x14, 0xF0, 0x80, ("rel", "NOMR"))   # waiting after a big correction
+    a.label("NS")
+    a.emit(0xEC, 0x30, 0xE7, 0x02, 0xF4, 0x04, 0xFA)        # r2 = |error|
+    mov_dptr(a, S_FLAG)
+    a.emit(0x24, 0x100 - BIG, 0x40, ("rel", "BIGE"))
+    a.emit(0xE4, 0xF0, 0x75, 0xF0, GAIN_SMALL, 0x80, ("rel", "CORR"))   # small: about half the error
+    a.label("BIGE")
+    a.emit(0xE0, 0x70, ("rel", "ACT"))                      # big, but the last reading was not:
+    a.emit(0x04, 0xF0, 0x74, 1, 0x12, ("abs", "LOG"))       #   only note it (a stalled pass gives one bad reading)
+    a.label("NOMR")
+    a.emit(0x80, ("rel", "NOM"))
+    a.label("ACT")                                          # big twice: fix it in one step, then wait
+    a.emit(0xE4, 0xF0, 0xA3, 0x74, SETTLE, 0xF0, 0x74, 2, 0x12, ("abs", "LOG"))
+    a.emit(0xEC, 0x20, 0xE7, ("rel", "BJ"))                 # early: a longer frame
+    a.emit(0x24, 0x100 - (LATE_MAX + 1), 0x50, ("rel", "BJ"))   # late by more than a shorter frame can take:
+    a.emit(0xED, 0xC3, 0x9C, 0xFA, 0x7C, 0xFF)              #   a longer frame, early by P - error
+    a.label("BJ")
+    a.emit(0x75, 0xF0, GAIN_BIG)
+    a.label("CORR")
+    a.emit(0xEA, 0xA4, 0xFA, 0xAB, 0xF0)                    # r3:r2 = |error| * gain, in lines
+    a.emit(0xEC, 0x20, 0xE7, ("rel", "LONG"))
+    a.emit(0x74, VT & 0xFF, 0xC3, 0x9A, 0xFA, 0x7B, VT >> 8, 0x80, ("rel", "WR"))   # late: VT - lines
+    a.label("LONG")
+    a.emit(0x74, VT & 0xFF, 0x2A, 0xFA, 0x74, VT >> 8, 0x3B, 0xFB, 0x80, ("rel", "WR"))   # early: VT + lines
     a.label("NOM")
-    mov_dptr(a, G + 13)
-    a.emit(0xE0)                                            # nominal vtotal
-    a.label("SETV")
-    a.emit(0xF8)
-    mov_dptr(a, G + 10)
-    a.emit(0xE0, 0x68, 0x60, ("rel", "GEXIT2"))             # unchanged: nothing to do
-    a.emit(0xE8, 0xF0)
-    mov_dptr(a, G + 15)
-    a.emit(0xF0)                                            # pending value
-    mov_dptr(a, G + 14)
-    a.emit(0x74, WRITE_DELAY, 0xF0)                         # write it WRITE_DELAY passes from now
-    a.label("GEXIT2")
+    a.emit(0x7A, VT & 0xFF, 0x7B, VT >> 8)
+    a.label("WR")
+    mov_dptr(a, 0xF624)
+    a.emit(0xEA, 0xF0, 0xA3, 0xEB, 0xF0)                    # lines per frame
+    mov_dptr(a, 0xF620)
+    a.emit(0x74, 0x01, 0xF0)                                # apply, and set the flag for the next frame start
     a.emit(0x02, NEXT >> 8, NEXT & 0xFF)
+    a.label("LOG")                                          # a = code: 1 big once, 2 big twice (corrected), 3 no input
+    a.emit(0xFE, 0x24, (S_LOGI & 0xFF), 0xF5, 0x82, 0x75, 0x83, G >> 8)
+    a.emit(0xE0, 0x04, 0xF0)                                # count it at G+10+code
+    mov_dptr(a, S_FRAME)
+    a.emit(0xE0, 0xF8, 0xA3, 0xE0, 0xF9)                    # r1:r0 = output frame
+    mov_dptr(a, S_LOGI)
+    a.emit(0xE0, 0xF5, 0x82)                                # dptr = next entry
+    a.emit(0xE8, 0xF0, 0xA3, 0xE9, 0xF0, 0xA3, 0xEC, 0xF0, 0xA3, 0xEE, 0xF0, 0xA3)
+    a.emit(0xE5, 0x82, 0x70, 0x02, 0x74, LOG & 0xFF)        # after the last entry: back to the first
+    mov_dptr(a, S_LOGI)
+    a.emit(0xF0, 0x22)
 
 
 def emit_watchdog(a):
@@ -336,7 +327,53 @@ def build(image):
     return bytes(fw)
 
 
+CODES = {1: "big error, ignored once", 2: "big error, corrected", 3: "no input frame"}
+
+
+def card_regs():
+    from ms2131 import Card
+    card = Card()
+
+    def rd(addr):
+        card.send(0xB5, addr >> 8, addr & 0xFF)
+        return card.recv()[3]
+
+    def wr(addr, value):
+        card.send(0xB6, addr >> 8, addr & 0xFF, value)
+    return rd, wr
+
+
+def show_log():
+    rd, _ = card_regs()
+    st = [rd(G + i) for i in range(16)]
+    if st[0] != 0xA7:
+        sys.exit("No genlock state: real 1440p has not run since the card was plugged in")
+    counts = st[11:14]
+    print(f"Output frames: {st[6] | st[7] << 8}. Passes per input frame: {st[4]}. Target: {st[5]}/256.")
+    print(", ".join(f"{CODES[c]}: {n}" for c, n in zip((1, 2, 3), counts)))
+    n = min(sum(counts), 48)
+    first = (st[10] - (LOG & 0xFF)) // 4 if sum(counts) > 48 else 0
+    for k in range(n):
+        e = LOG + 4 * ((first + k) % 48)
+        frame, err, code = rd(e) | rd(e + 1) << 8, rd(e + 2), rd(e + 3)
+        err = err - 256 if err > 127 else err
+        late = f"{err:+4} passes ({'late' if err > 0 else 'early'} ~{abs(err) * 6.5:.0f} lines)" if code != 3 else ""
+        print(f"  frame {frame:6} ({frame / 29.99:7.1f} s)  {CODES.get(code, code):24} {late}")
+
+
+def set_target(value):
+    rd, wr = card_regs()
+    if rd(G) != 0xA7 or rd(0xF586) != 0x1F:
+        sys.exit("Start a 1440p capture first")
+    wr(S_TGT, value)
+    print(f"Target {rd(S_TGT)}/256 until the next capture starts")
+
+
 def main():
+    if sys.argv[1:2] == ["log"] and len(sys.argv) == 2:
+        return show_log()
+    if sys.argv[1:2] == ["target"] and len(sys.argv) == 3 and sys.argv[2].isdigit() and int(sys.argv[2]) < 256:
+        return set_target(int(sys.argv[2]))
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     with open(sys.argv[1], "rb") as f:

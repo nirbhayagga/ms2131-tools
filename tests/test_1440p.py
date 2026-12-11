@@ -29,6 +29,16 @@ class Cpu:
     # --- helpers
     a = property(lambda s: s.sfr[0xE0], lambda s, v: s.sfr.__setitem__(0xE0, v & 255))
 
+    def movx_read(self, addr):
+        """0xE000-0xEFFF are 32-bit words: reading the first byte latches the other three (as the factory HID read
+        does). Bytes 1-3 read without it return the value from the last latch."""
+        if 0xE000 <= addr < 0xF000:
+            if addr & 3 == 0:
+                self.latch = {addr + i: self.x.get(addr + i, 0) for i in (1, 2, 3)}
+                return self.x.get(addr, 0)
+            return getattr(self, "latch", {}).get(addr, 0)
+        return self.x.get(addr, 0)
+
     def get(self, d):
         return self.ram[d] if d < 0x80 else self.sfr[d]
 
@@ -74,7 +84,7 @@ class Cpu:
             elif op == 0x12: stack.append(pc + 3); n = b1 << 8 | b2
             elif op == 0x22: n = stack.pop()
             elif op == 0x90: self.sfr[0x83], self.sfr[0x82] = b1, b2; n = pc + 3
-            elif op == 0xE0: self.a = self.x.get(self.dptr(), 0)
+            elif op == 0xE0: self.a = self.movx_read(self.dptr())
             elif op == 0xF0: self.x[self.dptr()] = self.a; self.writes.append((self.dptr(), self.a))
             elif op == 0x93: self.a = self.code[(self.a + self.dptr()) & 0xFFFF]
             elif op == 0xA3: d = self.dptr() + 1; self.sfr[0x83], self.sfr[0x82] = d >> 8 & 255, d & 255
@@ -110,6 +120,8 @@ class Cpu:
             elif op & 0xF8 == 0x08: self.ram[r] = self.ram[r] + 1 & 255
             elif op & 0xF8 == 0x18: self.ram[r] = self.ram[r] - 1 & 255
             elif op & 0xF8 == 0x28: self.add(self.ram[r])
+            elif op & 0xF8 == 0x38: self.add(self.ram[r], self.c)
+            elif op == 0x95: self.subb(self.get(b1)); n = pc + 2
             elif op & 0xF8 == 0x98: self.subb(self.ram[r])
             elif op & 0xF8 == 0x68: self.a ^= self.ram[r]
             elif op & 0xF8 == 0x78: self.ram[r] = b1; n = pc + 2
@@ -166,51 +178,116 @@ class RoutineTest(unittest.TestCase):
         cpu.x[0xF586] = 0x1F
         self.assertEqual(cpu.run(LABELS["WD"]), p.WD_SKIP)
 
-    def loop(self, period, rate, start, frames, sparse=False, jump=0):
-        """Closed loop with a simulated card; returns the distance from the target (input frames) at every output frame.
+    def loop(self, period, rate, start, frames, latched=False, stall=(), stall_before=1, slip=(), no_input_from=None,
+             target=None):
+        """Closed loop with a simulated card. Time is counted in main-loop passes.
 
-        sparse: away from the target, e160 misses most input frames. jump: at this output frame the output slips 3.7 ms
-        (measured on the card after a HID command)."""
-        cpu, rnd = Cpu(), random.Random(1)
+        period: passes per input frame. latched: a new frame length takes effect at the next frame start (otherwise at
+        once, as long as the line counter has not passed it). stall: output frames in which the main loop stops for 45
+        passes (6.5 ms, one HID command), starting stall_before passes before the frame ends. The passes are the clock,
+        so it stops too: a reading goes wrong only if the stall falls between an input frame and an output frame start.
+        slip: output frames after which the output slips 3.7 ms (measured on the
+        card after a HID command). Returns the distance from the target (in input frames) at every output frame start."""
+        cpu = Cpu()
         self.step(cpu)
-        line = p.HT / 120e6 * rate * period                   # main-loop passes per output line
-        t, next_in, next_out, edge, off = 0, period, period * (1 + start), 0, []
+        if target is not None:
+            cpu.x[p.S_TGT] = target
+        line = p.HT / 120e6 * rate * period                   # passes per output line
+        target = cpu.x[p.S_TGT] / 256
+        t, next_in, last_in, frame_start, off, frozen = 0, period, None, period * (1 + start), [], 0
+        self.starts, late_ok = 0, False
+        vt_now = vt_next = p.VT
+        cpu.x[0xF620] = 1
         while len(off) < frames:
             t += 1
             if t >= next_in:
-                next_in += period
-                if not (sparse and off and abs(off[-1]) > 0.1 and rnd.random() < 0.7):
-                    cpu.x[0xE160] = cpu.x.get(0xE160, 0) ^ 1
-            if t >= next_out:                                 # end of a picture: f1ac changes
-                d = (next_out - (next_in - period)) / period - p.GL_DEFAULTS[1] / 256
-                off.append((d + 0.5) % 1 - 0.5)
-                edge = next_out
-                next_out += (0x500 | cpu.x[0xF624]) * line
-                cpu.x[0xF1AC] = cpu.x.get(0xF1AC, 0) + 0x68 & 255
-                if len(off) == jump:
-                    next_out += 0.222 * period
-            vtotal = 0x500 | cpu.x[0xF624]
-            if any(reg == 0xF620 for reg, _ in self.step(cpu)):
-                since = (t - edge) / line                     # lines since the end of the picture; the frame ends at VT - 1450
-                self.assertGreater(since, (vtotal - 1450) * 1.5)
-                self.assertLess(since, 1400)
-            self.assertLessEqual(abs((0x500 | cpu.x[0xF624]) - p.VT), 16)
+                if no_input_from is None or len(off) < no_input_from:
+                    cpu.x[0xE346] = cpu.x.get(0xE346, 0) + 1 & 255
+                last_in, next_in = next_in, next_in + period
+            if t >= frame_start + vt_now * line:              # frame start
+                frame_start += vt_now * line
+                self.starts += 1
+                if latched:
+                    vt_now = vt_next
+                cpu.x[0xF620] = 0
+                if last_in is not None:
+                    off.append(((frame_start - last_in) / period - target + 0.5) % 1 - 0.5)
+                if len(off) in slip:
+                    frame_start += 0.222 * period
+            if frozen:
+                frozen -= 1
+                continue
+            for reg, v in self.step(cpu):
+                if reg == 0xF625:
+                    vt = cpu.x[0xF624] | v << 8
+                    since = (t - frame_start) / line
+                    self.assertLess(since, 300 if late_ok else 40, "frame length written late in the frame")
+                    late_ok = False
+                    self.assertTrue(1470 <= vt <= p.VT + 760, vt)
+                    if latched:
+                        vt_next = vt
+                    else:
+                        self.assertGreater(vt, since + 1, "line counter already past the new length")
+                        vt_now = vt
+            if len(off) in stall and frozen == 0 and 0 < frame_start + vt_now * line - t <= stall_before:
+                frozen, stall, late_ok = 45, tuple(x for x in stall if x != len(off)), True
+        self.cpu = cpu
         return [abs(x) for x in off]
 
-    def test_genlock(self):
-        """The output settles at the target phase, and vtotal is never written in a frame's last lines."""
-        for period, rate, start in ((117.2, 59.94, 0.45), (117.2, 60.0, 0.8), (90.0, 59.95, 0.3), (123.0, 60.0, 0.55)):
-            with self.subTest(period=period, rate=rate, start=start):
-                self.assertLess(max(self.loop(period, rate, start, 250)[120:]), 0.035, "not locked after 4 s")
+    def log(self, cpu):
+        n = sum(cpu.x.get(p.G + 10 + c, 0) for c in (1, 2, 3))
+        return [(cpu.x[p.LOG + 4 * i] | cpu.x[p.LOG + 4 * i + 1] << 8, cpu.x[p.LOG + 4 * i + 3]) for i in range(min(n, 48))]
 
-    def test_genlock_recovers(self):
-        """After a slip, with most input frames missed on the way, it is back in place within two seconds."""
+    def test_genlock(self):
+        """From any phase it is in place within half a second and stays there."""
+        for period, rate in ((117.2, 59.94), (117.2, 60.0), (100.0, 59.95), (125.0, 60.0)):
+            for start in (0.05, 0.5, 0.8):
+                for latched in (False, True):
+                    with self.subTest(period=period, rate=rate, start=start, latched=latched):
+                        off = self.loop(period, rate, start, 60, latched)
+                        self.assertLess(max(off[15:]), 0.035, "not locked after half a second")
+
+    def test_one_stalled_reading_is_ignored(self):
+        """A stall between an input frame and the output frame start spoils one reading: logged, no correction."""
+        for latched in (False, True):
+            with self.subTest(latched=latched):
+                off = self.loop(117.2, 59.94, 0.5, 80, latched, stall=(40, 55), stall_before=50, target=128)
+                self.assertLess(max(off[20:]), 0.035)
+                late = [c for f, c in self.log(self.cpu) if f > 20]
+                self.assertEqual(late, [1, 1], "each stall: one reading noted, no correction")
+
+    def test_stalls_do_not_disturb(self):
+        """Stalls anywhere in the frame, with the real target: no correction and no tear."""
+        for before in (1, 3, 20, 60, 115, 200):
+            with self.subTest(before=before):
+                off = self.loop(117.2, 59.94, 0.5, 70, stall=(30, 40, 50), stall_before=before)
+                self.assertLess(max(off[20:]), 0.035)
+                self.assertEqual([c for f, c in self.log(self.cpu) if f > 20 and c == 2], [])
+
+    def test_slip_recovers(self):
+        """After a 3.7 ms slip it is back in place within 10 output frames."""
         for rate, start in ((59.94, 0.45), (60.0, 0.7), (59.95, 0.2)):
-            with self.subTest(rate=rate, start=start):
-                off = self.loop(117.2, rate, start, 270, sparse=True, jump=150)
-                self.assertLess(max(off[120:150]), 0.035, "not locked after 4 s")
-                self.assertGreater(max(off[150:160]), 0.1, "the slip did not happen")
-                self.assertLess(max(off[210:]), 0.035, "not locked again 2 s after a slip")
+            for latched in (False, True):
+                with self.subTest(rate=rate, start=start, latched=latched):
+                    off = self.loop(117.2, rate, start, 70, latched, slip=(40,))
+                    self.assertLess(max(off[20:40]), 0.035)
+                    self.assertGreater(max(off[40:43]), 0.1, "the slip did not happen")
+                    self.assertLess(max(off[50:]), 0.035, "not back within 10 frames")
+
+    def test_lost_input(self):
+        """Without input frames it falls back to the nominal length and logs it."""
+        self.loop(117.2, 60.0, 0.3, 60, no_input_from=40)
+        cpu = self.cpu
+        self.assertEqual(cpu.x[0xF624] | cpu.x[0xF625] << 8, p.VT)
+        self.assertIn(3, [c for _, c in self.log(cpu)])
+
+    def test_log(self):
+        """Entries carry increasing output frame numbers, and the counters match."""
+        self.loop(117.2, 59.94, 0.5, 80, stall=(40, 50, 60))
+        entries = self.log(self.cpu)
+        frames = [f for f, _ in entries]
+        self.assertEqual(frames, sorted(frames))
+        self.assertEqual(self.cpu.x[p.S_FRAME] | self.cpu.x[p.S_FRAME + 1] << 8, self.starts)
 
 
 if __name__ == "__main__":
