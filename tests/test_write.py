@@ -135,5 +135,27 @@ class WriteTest(unittest.TestCase):
         self.assertEqual(self.run_write(sim, allow_hub=True), 0)
 
 
+class PickTest(unittest.TestCase):
+    MS2131 = ("/sys/class/hidraw/hidraw2", "HID_ID=0003:0000345F:00002131\nHID_NAME=MS2131\n")
+    ROM = ("/sys/class/hidraw/hidraw2", "HID_ID=0003:0000534D:00002130\n")
+    OPEN = ("/sys/class/hidraw/hidraw3", "HID_ID=0003:0000345F:00002130\n")
+    MOUSE = ("/sys/class/hidraw/hidraw0", "HID_ID=0003:0000046D:0000C077\n")
+
+    def test_ms2131_and_boot_rom(self):
+        self.assertEqual(ms2131.pick([self.MOUSE, self.MS2131]), ("MS2131", self.MS2131[0]))
+        self.assertEqual(ms2131.pick([self.ROM])[0], "MS213x boot ROM")
+
+    def test_2130_needs_the_flag(self):
+        with self.assertRaises(SystemExit) as e:
+            ms2131.pick([self.MOUSE, self.OPEN])
+        self.assertIn("--allow-2130", str(e.exception.code))
+        self.assertEqual(ms2131.pick([self.MOUSE, self.OPEN], allow_2130=True)[1], self.OPEN[0])
+
+    def test_nothing_found(self):
+        with self.assertRaises(SystemExit) as e:
+            ms2131.pick([self.MOUSE])
+        self.assertEqual(e.exception.code, "No MS2131 found")
+
+
 if __name__ == "__main__":
     unittest.main()

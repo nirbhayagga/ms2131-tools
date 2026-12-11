@@ -6,7 +6,7 @@
     ms2131.py patch <in.bin> <out.bin> [--video NAME] [--audio NAME] [--maker NAME] [--hdmi NAME]
                                   [--no-sharpen] [--audio-48k] [--no-4k]
                                   build a modified image, offline
-    ms2131.py write <file.bin> --yes [--allow-hub]
+    ms2131.py write <file.bin> --yes [--allow-hub] [--allow-2130]
                                   erase, program and verify the flash; puts the old content back on failure
 
 --video / --audio  USB device names, up to 15 characters
@@ -15,6 +15,8 @@
 --no-sharpen       turn off the sharpening filter used for YUYV capture
 --audio-48k        offer the HDMI source only 48 kHz 16-bit stereo, which is what USB delivers
 --no-4k            stop offering 4K modes to the HDMI source (the chip scales them down anyway)
+--allow-2130       also write to a card that shows up as 345f:2130: only for an MS2131 running open-ms2130, to put
+                   your backup back. A real MS2130 stick has the same ID, and an MS2131 image would break it.
 
 Protocol from https://github.com/steve-m/ms213x_flash (MIT).
 """
@@ -29,6 +31,7 @@ import sys
 import time
 
 IDS = {"0000345F:00002131": "MS2131", "0000534D:00002130": "MS213x boot ROM"}
+ID_2130 = "0000345F:00002130"   # a real MS2130 stick, or an MS2131 running open-ms2130
 FLASH_SIZE, PAGE, HDR = 0x10000, 256, 0x30
 
 
@@ -36,26 +39,36 @@ def ioc(nr, size):  # _IOC(READ|WRITE, 'H', nr, size)
     return (3 << 30) | (size << 16) | (ord("H") << 8) | nr
 
 
+def pick(devices, allow_2130=False):
+    """devices: (hidraw path, uevent text) pairs. Return (name, path) of the card to use, or exit with the reason."""
+    ids = {**IDS, ID_2130: "345f:2130 (open-ms2130)"} if allow_2130 else IDS
+    for path, uevent in devices:
+        name = next((n for i, n in ids.items() if i in uevent), None)
+        if name:
+            return name, path
+    if any(ID_2130 in uevent for _, uevent in devices):
+        sys.exit("Found a 345f:2130 device: a real MS2130 stick, or an MS2131 running open-ms2130. An MS2131 image\n"
+                 "would break a real MS2130. Only if this is your MS2131 running open-ms2130, add --allow-2130.")
+    sys.exit("No MS2131 found")
+
+
 class Card:
-    def __init__(self):
+    def __init__(self, allow_2130=False):
+        self.allow_2130 = allow_2130
         self.open()
 
     def open(self):
-        for path in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
-            uevent = open(path + "/device/uevent").read()
-            name = next((n for i, n in IDS.items() if i in uevent), None)
-            if name:
-                node = "/dev/" + os.path.basename(path)
-                try:
-                    self.fd = os.open(node, os.O_RDWR)
-                except PermissionError:
-                    sys.exit(f"{name} is at {node}, but you may not open it. Install 70-ms2131.rules and re-plug.")
-                print(f"Found {name} at {node}")
-                # USB port path such as 4-1 (direct) or 4-1.4 (port 4 of a hub)
-                port = re.findall(r"/(\d+-[\d.]+)/", os.path.realpath(path))
-                self.behind_hub = bool(port) and "." in port[-1]
-                return
-        sys.exit("No MS2131 found")
+        paths = sorted(glob.glob("/sys/class/hidraw/hidraw*"))
+        name, path = pick([(p, open(p + "/device/uevent").read()) for p in paths], self.allow_2130)
+        node = "/dev/" + os.path.basename(path)
+        try:
+            self.fd = os.open(node, os.O_RDWR)
+        except PermissionError:
+            sys.exit(f"{name} is at {node}, but you may not open it. Install 70-ms2131.rules and re-plug.")
+        print(f"Found {name} at {node}")
+        # USB port path such as 4-1 (direct) or 4-1.4 (port 4 of a hub)
+        port = re.findall(r"/(\d+-[\d.]+)/", os.path.realpath(path))
+        self.behind_hub = bool(port) and "." in port[-1]
 
     def reconnect(self):
         """After a USB error: drop the dead handle and wait for the card to come back."""
@@ -309,7 +322,7 @@ def flash(card, target):
     return False
 
 
-def write(path, card=None, allow_hub=False):
+def write(path, card=None, allow_hub=False, allow_2130=False):
     with open(path, "rb") as f:
         image = f.read()
     if len(image) > FLASH_SIZE:
@@ -318,7 +331,7 @@ def write(path, card=None, allow_hub=False):
     if not ok:
         sys.exit(f"Image is not valid, nothing was written: {text}")
     image = image.ljust(FLASH_SIZE, b"\xff")
-    card = card or Card()
+    card = card or Card(allow_2130)
     if card.behind_hub and not allow_hub:
         sys.exit("The card is behind a USB hub, nothing was written. Plug it straight into the computer, because a\n"
                  "dropped connection can interrupt the write (--allow-hub overrides this).")
@@ -363,6 +376,7 @@ def main():
     p.add_argument("input")
     p.add_argument("--yes", action="store_true", required=True)
     p.add_argument("--allow-hub", action="store_true")
+    p.add_argument("--allow-2130", action="store_true")
     args = ap.parse_args()
     if args.cmd == "backup":
         backup(args.output)
@@ -371,7 +385,7 @@ def main():
     elif args.cmd == "patch":
         patch(args)
     else:
-        sys.exit(write(args.input, allow_hub=args.allow_hub))
+        sys.exit(write(args.input, allow_hub=args.allow_hub, allow_2130=args.allow_2130))
 
 
 if __name__ == "__main__":
