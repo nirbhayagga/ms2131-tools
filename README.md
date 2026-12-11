@@ -85,7 +85,14 @@ Results on one card:
 - Reading or writing the card with `ms2131.py` during a 1440p capture makes it tear for a second or two.
 
 **Extra risks:** this adds code that runs all the time, and it runs the card's memory at 210 instead of 180 MHz once
-1440p has been used. Captures of many hours have not been tested.
+1440p has been used. Captures of many hours have not been tested. Two more limits were measured by
+[open-ms2130](https://github.com/columna1/open-ms2130) on the related MS2130 and are not yet checked on the MS2131:
+
+- The memory read timing is picked at start-up for 180 MHz and kept at 210. On their sticks fewer timings worked at
+  210 MHz, and a wrong one gives noisy, fuzzy video. The tested card is exact; if yours looks noisy in 1440p, write
+  your original firmware back.
+- Storing all 2560 columns uses most of the memory bandwidth: a 1440p60 source needs about 344 Mpx/s, and they found
+  about 355 fine and 390 broken. Keep the source at 60 Hz.
 
 ## How it works
 

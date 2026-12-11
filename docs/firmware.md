@@ -77,7 +77,19 @@ what belongs to this build and what was found on top of it.
 | `0xf622`, `0xf624` | output line length and lines per frame, little-endian; `0xf620` = 1 applies them |
 | `0xf62e`, `0xf63a`, `0xf646` | first and last + 1 column of the picture inside the line (three copies) |
 
-**Memory clock.** A still pattern was clean at 210, 204 and 199.5 MHz and corrupt at 198 MHz.
+**Memory clock.** A still pattern was clean at 210, 204 and 199.5 MHz and corrupt at 198 MHz, so 210 leaves about 5 %
+on this card. Two related limits were measured on MS2130 sticks by
+[open-ms2130](https://github.com/columna1/open-ms2130) (`docs/registers.md` there) and have not been checked here:
+
+- `0xf5c1` bits 4:0 are the memory read-capture delay tap. On the MS2130 the factory firmware tests all 32 taps at
+  start-up with `0xf5c0` bit 0 and loads the middle of the longest working run. This build has the same `0xf5c0` test
+  (ROM `0xf3c9`). Their sticks failed more taps at 210 MHz than at 180 (12-21 instead of 13-17 on one, 12-25 instead
+  of 12-21 on the other), and a failing tap corrupts about 1.5 % of the stored pixels. The patch keeps the start-up
+  tap.
+- Bandwidth: a 2560-wide 1:1 store was exact at about 355 Mpx/s and broken at about 390, counting
+  2560 x (input lines per second + output lines per second). A 1440p59.95 source with reduced blanking (2720 x 1481
+  total, 88.8 k lines/s) with this patch's output (120 MHz / 2636 = 45.5 k lines/s) comes to about 344. Shorter
+  output lines raise it.
 
 **Line length.** One buffer is written 60 times and read 30 times per second, so the writer overtakes the reader once
 per frame. That is invisible only while it happens between two pictures. Shorter lines leave more time there: 1.3 ms
