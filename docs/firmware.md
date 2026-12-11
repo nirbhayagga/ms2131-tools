@@ -51,6 +51,9 @@ Unnumbered 8-byte feature reports on interface 4.
 
 The running firmware stays in RAM, so the card keeps working after an erase until it loses power.
 
+Registers in `0xe000`-`0xefff` are 32-bit words: reading the first byte of a word latches the other three. The `b5`
+command does that for you. Firmware code has to read the first byte itself, or it gets whatever was latched last.
+
 One command takes about 6.5 ms. During a 1440p capture with the patch below, a command also makes the output slip by
 about 3.7 ms, which shows as a tear line until the genlock has pulled it back.
 
@@ -65,16 +68,19 @@ what belongs to this build and what was found on top of it.
 | Last call of the main loop, now calls the new routine | `0x540f` (target `0xe1a5`) |
 | Output watchdog, skipped while the single buffer is active | `0xa12a` |
 | 2560x1440 output timing record | `0x2b49` (RAM copy at XDATA `0x2126`) |
-| New routine | `0xf915`, 643 bytes |
+| New routine | `0xf915`, 644 bytes |
 
 | XDATA | Content |
 |---|---|
 | `0x1bfb`, `0x1c21` | size of the HDMI input and of the USB output: width, height, big-endian |
-| `0x5c00`-`0x5c0f` | genlock state (unused by the factory firmware) |
+| `0x5c00`-`0x5c0f`, `0x5c40`-`0x5cff` | genlock state and log (unused by the factory firmware) |
+| `0xe160`-`0xe163` | input frame period in 24 MHz ticks, little-endian (found by open-ms2130) |
+| `0xe346`-`0xe347` | input frame counter, little-endian |
 | `0xd121`-`0xd124` | memory PLL: 180 MHz from the factory, 210 MHz with the patch |
 | `0xf601` | `4b` = columns pass a half-pixel filter, `48` = filter off |
 | `0xf609` | `03` = rows 1:1, otherwise neighbouring rows are mixed |
 | `0xf622`, `0xf624` | output line length and lines per frame, little-endian; `0xf620` = 1 applies them |
+| `0xf620` | bit 0, once set, clears at the next output frame start (found by open-ms2130) |
 | `0xf62e`, `0xf63a`, `0xf646` | first and last + 1 column of the picture inside the line (three copies) |
 
 **Memory clock.** A still pattern was clean at 210, 204 and 199.5 MHz and corrupt at 198 MHz, so 210 leaves about 5 %
@@ -101,9 +107,30 @@ has to start earlier in the line: column 60 instead of 100. Two limits showed up
 
 The patch uses 2636 x 1518, which is 29.989 fps and lies between half of 59.94 and half of 60 Hz.
 
-**Corrections.** The genlock makes frames 2 to 16 lines longer or shorter, depending on the error. With 2 lines only, it
-needed 10 seconds and more to settle at 60.00 Hz; now it takes about one.
+**Genlock.** The output runs from its own clock at about half the input rate, so it drifts and has to be pulled back.
+The routine counts main-loop passes (about 117 per input frame at 60 Hz, tracked) and uses two events:
 
-**When to write them.** `0xf1ac` changes at the end of the picture, and the frame ends `lines - 1450` lines later. If a
-smaller line count is written when the line counter is already past it, the counter runs on to 65536 and the stream
-freezes for 1.46 s. The patch waits 30 main-loop passes (about 4.3 ms), which is well inside the next picture.
+- Input frame: `0xe346` changes. It counted 50.1, 60.1 and 120.2 frames per second with 50, 60 and 120 Hz sources.
+  The routine reads `0xe344` first. Read alone, `0xe346` only changed when the factory firmware latched the word,
+  about every 20 ms.
+- Output frame start: `0xf620` bit 0 clears. The routine writes the length of the next frame right then, while the line
+  counter is near 0, and sets the bit again. A smaller line count written after the counter has passed it makes the
+  counter run on to 65536, which freezes the stream for 1.46 s. Earlier versions took the frame end from `0xf1ac`,
+  which changes at the end of the picture, and had to wait before writing.
+
+At each output frame start it compares the passes since the last input frame (modulo one input frame) with the target,
+26/256 of an input frame. A sweep with moving video had no torn frames from 16 to 36, some at 12 and all at 40
+(open-ms2130 found 252 to 20 on the MS2130, with an input event from `0xe160`). Errors below 5
+passes (about 32 lines) change the next frame by 3 lines per pass. A bigger error counts only if the reading before was
+big too, so one odd reading does not cause a jump (a main-loop stall between an input frame and the output frame
+start gives one). Then one frame is changed by the whole error, 6 lines
+per pass: shorter if it is late by up to 7 passes, otherwise longer by up to one input frame. The next 2 frames keep
+the normal length while that takes effect. In the emulator it locks within 8 frames from any start at the measured
+loop speed (19 if the loop runs a quarter faster or slower) and is back within 10 frames after a 3.7 ms slip. The two-reading rule, the one-step correction and `0xf620`
+follow open-ms2130's genlock.
+
+**Log.** `0x5c40`-`0x5cff` holds the last 48 events, 4 bytes each: output frame number (little-endian), error in
+passes (signed, + = late) and a code: 1 = big error seen once and ignored, 2 = big error corrected, 3 = no input frame
+for 255 passes. `0x5c0b`-`0x5c0d` count the codes, `0x5c0a` points to the next entry and `0x5c06` counts output frames.
+`./patch_1440p.py log` prints it. Read it after a capture and before the next one, because setting up 1440p clears
+it. `./patch_1440p.py target N` changes the target during a capture, until the next setup.

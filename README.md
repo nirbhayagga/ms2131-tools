@@ -79,10 +79,12 @@ It only accepts firmware build `Mar 05 2025` (`./ms2131.py info original.bin` sh
 Results on one card:
 
 - A still test pattern arrived with every compared pixel right, in 30 of 30 starts.
-- Xbox Series S, 8 minutes of a game: 29.98 fps, no dropped frames.
-- A tear line shows for about the first second of a capture. After that there were three flickers of 0.3 s or less near
-  the bottom edge in 4 minutes.
-- Reading or writing the card with `ms2131.py` during a 1440p capture makes it tear for a second or two.
+- Moving test video from a laptop at 60 Hz: 1 torn frame in 1800, the first one.
+- Xbox Series S, 8 minutes of a game with the previous version: 29.98 fps, no dropped frames. That version tore for
+  about the first second and flickered three times in 4 minutes; this one has not been tried with the Xbox yet.
+- Reading or writing the card with `ms2131.py` during a 1440p capture makes it tear briefly while it locks again.
+
+After a capture, `./patch_1440p.py log` shows what the genlock did; please add it to a bug report.
 
 **Extra risks:** this adds code that runs all the time, and it runs the card's memory at 210 instead of 180 MHz once
 1440p has been used. Captures of many hours have not been tested. Two more limits were measured by
@@ -101,14 +103,14 @@ Results on one card:
 ```
 python3 tests/test_write.py            # simulated card, no hardware needed
 python3 tests/test_patch.py
-python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator, about a minute
+python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator, about a minute and a half
 ```
 
 ## Roadmap
 
 - Real 1440p for other firmware builds. This needs someone with a card on that build to help test; open an issue if
   that is you
-- Fewer tear flickers in real 1440p, from the short bursts that remain after the first second
+- Check the new genlock with more sources, starting with the Xbox
 - Follow up on the reports upstream: [ms213x_flash#4](https://github.com/steve-m/ms213x_flash/issues/4) (serial
   number lost on write, failed erase and verify reported as success) and
   [ms2131-1440p-firmware#1](https://github.com/danilobreda/ms2131-1440p-firmware/issues/1) (column filter, shorter
