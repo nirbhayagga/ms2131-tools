@@ -80,8 +80,13 @@ Results on one card:
 
 - A still test pattern arrived with every compared pixel right, in 30 of 30 starts.
 - Moving test video from a laptop at 60 Hz: 1 torn frame in 1800, the first one.
-- Xbox Series S, 8 minutes of a game with the previous version: 29.98 fps, no dropped frames. That version tore for
-  about the first second and flickered three times in 4 minutes; this one has not been tried with the Xbox yet.
+- Xbox Series S at 2560x1440 60 Hz (it sends 8-bit RGB), 10 minutes of a game: 17,971 frames, none dropped, no gap over
+  50 ms. The genlock made 46 big corrections in that run, so a few frames may have torn. In 18 shorter captures (7
+  minutes in total) it made none after the first 6 frames. The cause is not known yet.
+- **Fixed, not yet tried on a card:** versions before 2026-12-12 lose the genlock once the source has been on for about
+  18 minutes, and the picture can tear from then on. The input frame counter they use stops at 65535. The patch now uses
+  a flag that the source sets with every frame. If you flashed an older version, build and flash it again; until then, replugging the card gives you another
+  18 minutes.
 - Reading or writing the card with `ms2131.py` during a 1440p capture makes it tear briefly while it locks again.
 
 After a capture, `./patch_1440p.py log` shows what the genlock did; please add it to a bug report.
@@ -110,7 +115,8 @@ python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator
 
 - Real 1440p for other firmware builds. This needs someone with a card on that build to help test; open an issue if
   that is you
-- Check the new genlock with more sources, starting with the Xbox
+- Try the 18-minute fix on a card with a capture of more than 18 minutes, and find out what caused the corrections
+  with the Xbox
 - Follow up on the reports upstream: [ms213x_flash#4](https://github.com/steve-m/ms213x_flash/issues/4) (serial
   number lost on write, failed erase and verify reported as success) and
   [ms2131-1440p-firmware#1](https://github.com/danilobreda/ms2131-1440p-firmware/issues/1) (column filter, shorter
