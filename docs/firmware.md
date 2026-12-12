@@ -75,7 +75,9 @@ what belongs to this build and what was found on top of it.
 | `0x1bfb`, `0x1c21` | size of the HDMI input and of the USB output: width, height, big-endian |
 | `0x5c00`-`0x5c0f`, `0x5c40`-`0x5cff` | genlock state and log (unused by the factory firmware) |
 | `0xe160`-`0xe163` | input frame period in 24 MHz ticks, little-endian (found by open-ms2130) |
-| `0xe346`-`0xe347` | input frame counter, little-endian |
+| `0xe346`-`0xe347` | input frame counter, little-endian; stops at `0xffff` (about 18 minutes at 60 Hz) |
+| `0xef80`-`0xef83` | packet flags, a 32-bit word; bit 18 = AVI InfoFrame received. Write 1s to `0xef88`-`0xef8b` to clear |
+| `0xeff4` | bit 2: packet decoder on; switching it off and on clears the input frame counter, but mutes the audio for 0.35 s |
 | `0xd121`-`0xd124` | memory PLL: 180 MHz from the factory, 210 MHz with the patch |
 | `0xf601` | `4b` = columns pass a half-pixel filter, `48` = filter off |
 | `0xf609` | `03` = rows 1:1, otherwise neighbouring rows are mixed |
@@ -110,9 +112,12 @@ The patch uses 2636 x 1518, which is 29.989 fps and lies between half of 59.94 a
 **Genlock.** The output runs from its own clock at about half the input rate, so it drifts and has to be pulled back.
 The routine counts main-loop passes (about 117 per input frame at 60 Hz, tracked) and uses two events:
 
-- Input frame: `0xe346` changes. It counted 50.1, 60.1 and 120.2 frames per second with 50, 60 and 120 Hz sources.
-  The routine reads `0xe344` first. Read alone, `0xe346` only changed when the factory firmware latched the word,
-  about every 20 ms.
+- Input frame: bit 18 of `0xef80` (AVI InfoFrame received) is set. The routine then clears it through `0xef88`. Like all
+  words at `0xe000`-`0xefff`, it has to be read from its first byte on, which latches the other three. With an Xbox the
+  flag came once per input frame, within 1/256 of a frame of the step of the frame counter at `0xe346`. Versions before
+  2026-12-12 used that counter, but it does not wrap: it stops at `0xffff`, after about 18 minutes at 60 Hz. The factory
+  firmware clears all the flags about twice a second and never tests this one. The routine copes with a lost flag: the
+  position is taken modulo one frame. A DVI source sends no InfoFrame, so the genlock does not work with it.
 - Output frame start: `0xf620` bit 0 clears. The routine writes the length of the next frame right then, while the line
   counter is near 0, and sets the bit again. A smaller line count written after the counter has passed it makes the
   counter run on to 65536, which freezes the stream for 1.46 s. Earlier versions took the frame end from `0xf1ac`,
@@ -131,6 +136,6 @@ follow open-ms2130's genlock.
 
 **Log.** `0x5c40`-`0x5cff` holds the last 48 events, 4 bytes each: output frame number (little-endian), error in
 passes (signed, + = late) and a code: 1 = big error seen once and ignored, 2 = big error corrected, 3 = no input frame
-for 255 passes. `0x5c0b`-`0x5c0d` count the codes, `0x5c0a` points to the next entry and `0x5c06` counts output frames.
+for 255 passes. `0x5c0b`-`0x5c0d` count the codes (up to 255), `0x5c0a` points to the next entry and `0x5c06` counts output frames.
 `./patch_1440p.py log` prints it. Read it after a capture and before the next one, because setting up 1440p clears
 it. `./patch_1440p.py target N` changes the target during a capture, until the next setup.

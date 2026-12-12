@@ -17,7 +17,7 @@ class Cpu:
     def __init__(self, fmt=2):
         self.code = bytearray(0x10000)
         self.code[ORG:ORG + len(CODE)] = CODE
-        self.x, self.writes = {}, []
+        self.x, self.writes, self.cleared = {0xEF80: 0, 0xEF81: 0, 0xEF82: 0x0B, 0xEF83: 0}, [], set()
         for base, vals in MODE.items():
             for i, v in enumerate(vals):
                 self.x[base + i] = v
@@ -38,6 +38,21 @@ class Cpu:
                 return self.x.get(addr, 0)
             return getattr(self, "latch", {}).get(addr, 0)
         return self.x.get(addr, 0)
+
+    def movx_write(self, addr, v):
+        self.x[addr] = v
+        self.writes.append((addr, v))
+        if addr == 0xEF8B:                                  # a 32-bit word: clears the flags with its last byte
+            mask = [self.x.get(0xEF88 + i, 0) for i in range(4)]
+            self.cleared.add(bytes(mask))
+            for i, m in enumerate(mask):
+                self.x[0xEF80 + i] &= ~m & 255
+
+    def input_frame(self):
+        """What the card does once per input frame: the packet flags, and a counter that stops at ffff."""
+        n = min((self.x.get(0xE346, 0) | self.x.get(0xE347, 0) << 8) + 1, 0xFFFF)
+        self.x[0xE346], self.x[0xE347] = n & 255, n >> 8
+        self.x[0xEF82] |= 0x0F
 
     def get(self, d):
         return self.ram[d] if d < 0x80 else self.sfr[d]
@@ -66,11 +81,17 @@ class Cpu:
         t = self.a - v - self.c
         self.c, self.a = int(t < 0), t
 
-    def run(self, pc=ORG, limit=20000):
+    def call(self, pc):
+        """Run a subroutine of the routine: a small stub calls it and then leaves."""
+        stub = ORG + len(CODE)
+        self.code[stub:stub + 6] = bytes([0x12, pc >> 8, pc & 255, 0x02, p.NEXT >> 8, p.NEXT & 255])
+        return self.run(stub, extra=6)
+
+    def run(self, pc=ORG, limit=20000, extra=0):
         """Run until the routine leaves to firmware code; returns that address."""
         sp0, stack = self.sfr[0x81], []
         for _ in range(limit):
-            if not ORG <= pc < ORG + len(CODE):
+            if not ORG <= pc < ORG + len(CODE) + extra:
                 if pc == p.DELAY:
                     self.delays += 1
                     pc = stack.pop()
@@ -85,7 +106,7 @@ class Cpu:
             elif op == 0x22: n = stack.pop()
             elif op == 0x90: self.sfr[0x83], self.sfr[0x82] = b1, b2; n = pc + 3
             elif op == 0xE0: self.a = self.movx_read(self.dptr())
-            elif op == 0xF0: self.x[self.dptr()] = self.a; self.writes.append((self.dptr(), self.a))
+            elif op == 0xF0: self.movx_write(self.dptr(), self.a)
             elif op == 0x93: self.a = self.code[(self.a + self.dptr()) & 0xFFFF]
             elif op == 0xA3: d = self.dptr() + 1; self.sfr[0x83], self.sfr[0x82] = d >> 8 & 255, d & 255
             elif op == 0x74: self.a = b1; n = pc + 2
@@ -179,30 +200,33 @@ class RoutineTest(unittest.TestCase):
         self.assertEqual(cpu.run(LABELS["WD"]), p.WD_SKIP)
 
     def loop(self, period, rate, start, frames, latched=False, stall=(), stall_before=1, slip=(), no_input_from=None,
-             target=None):
+             target=None, count=0, lost=lambda n: False):
         """Closed loop with a simulated card. Time is counted in main-loop passes.
 
         period: passes per input frame. latched: a new frame length takes effect at the next frame start (otherwise at
         once, as long as the line counter has not passed it). stall: output frames in which the main loop stops for 45
         passes (6.5 ms, one HID command), starting stall_before passes before the frame ends. The passes are the clock,
         so it stops too: a reading goes wrong only if the stall falls between an input frame and an output frame start.
-        slip: output frames after which the output slips 3.7 ms (measured on the
-        card after a HID command). Returns the distance from the target (in input frames) at every output frame start."""
+        count: start value of the input frame counter. lost: input frames (by number) whose flag the routine never sees.
+        slip: output frames after which the output slips 3.7 ms (measured on the card after a HID command).
+        Returns the distance from the target (in input frames) at every output frame start."""
         cpu = Cpu()
         self.step(cpu)
         if target is not None:
             cpu.x[p.S_TGT] = target
+        cpu.x[0xE346], cpu.x[0xE347] = count & 255, count >> 8
         line = p.HT / 120e6 * rate * period                   # passes per output line
         target = cpu.x[p.S_TGT] / 256
         t, next_in, last_in, frame_start, off, frozen = 0, period, None, period * (1 + start), [], 0
-        self.starts, late_ok = 0, False
+        self.starts, late_ok, n_in = 0, False, 0
         vt_now = vt_next = p.VT
         cpu.x[0xF620] = 1
         while len(off) < frames:
             t += 1
             if t >= next_in:
-                if no_input_from is None or len(off) < no_input_from:
-                    cpu.x[0xE346] = cpu.x.get(0xE346, 0) + 1 & 255
+                n_in += 1
+                if (no_input_from is None or len(off) < no_input_from) and not lost(n_in):
+                    cpu.input_frame()
                 last_in, next_in = next_in, next_in + period
             if t >= frame_start + vt_now * line:              # frame start
                 frame_start += vt_now * line
@@ -273,6 +297,38 @@ class RoutineTest(unittest.TestCase):
                     self.assertLess(max(off[20:40]), 0.035)
                     self.assertGreater(max(off[40:43]), 0.1, "the slip did not happen")
                     self.assertLess(max(off[50:]), 0.035, "not back within 10 frames")
+
+    def test_full_frame_counter(self):
+        """The counter stops after 18 minutes at 60 Hz. The genlock must not depend on it."""
+        for count, when in ((0xFFFF - 60, "stops while locked"), (0xFFFF, "stopped before the capture")):
+            with self.subTest(when):
+                off = self.loop(117.2, 59.94, 0.6, 70, count=count)
+                self.assertLess(max(off[15:]), 0.035)
+                self.assertEqual([c for f, c in self.log(self.cpu) if f > 15], [])
+
+    def test_lost_flags(self):
+        """The factory firmware clears all the flags about twice a second, and a source may send only every second one."""
+        for name, lost in (("every 30th", lambda n: n % 30 == 0), ("every 7th", lambda n: n % 7 == 0),
+                           ("every second", lambda n: n % 2 == 0)):
+            for start in (0.1, 0.6):
+                with self.subTest(name, start=start):
+                    off = self.loop(117.2, 59.94, start, 120, lost=lost)
+                    self.assertLess(max(off[15:]), 0.035)
+                    self.assertEqual([c for f, c in self.log(self.cpu) if f > 15], [])
+
+    def test_only_its_own_flag_is_cleared(self):
+        self.loop(117.2, 59.94, 0.6, 20)
+        self.assertEqual(self.cpu.cleared, {bytes([0, 0, 4, 0])})
+        self.assertEqual(self.cpu.x[0xEF82] & 0x0B, 0x0B)
+
+    def test_log_counters_stop_at_255(self):
+        cpu = Cpu()
+        self.step(cpu)
+        cpu.x[p.G + 11] = 254
+        for _ in range(3):
+            cpu.sfr[0xE0], cpu.ram[4] = 1, 5
+            cpu.call(LABELS["LOG"])
+        self.assertEqual(cpu.x[p.G + 11], 255)
 
     def test_lost_input(self):
         """Without input frames it falls back to the nominal length and logs it."""
