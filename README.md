@@ -83,10 +83,11 @@ Results on one card:
 - Xbox Series S at 2560x1440 60 Hz (it sends 8-bit RGB), 10 minutes of a game: 17,971 frames, none dropped, no gap over
   50 ms. The genlock made 46 big corrections in that run, so a few frames may have torn. In 18 shorter captures (7
   minutes in total) it made none after the first 6 frames. The cause is not known yet.
-- **Fixed, not yet tried on a card:** versions before 2026-12-12 lose the genlock once the source has been on for about
-  18 minutes, and the picture can tear from then on. The input frame counter they use stops at 65535. The patch now uses
-  a flag that the source sets with every frame. If you flashed an older version, build and flash it again; until then, replugging the card gives you another
-  18 minutes.
+- **Fixed on 2026-12-12:** versions before that lose the genlock once the source has been on for about 18 minutes, and the
+  picture can tear from then on. The input frame counter they use stops at 65535. The patch now uses a flag that the source
+  sets with every frame. Checked with the Xbox in a 5-minute capture of a game across that point: 8,990 frames, no gap over
+  40 ms, one genlock correction at the start and none after it. If you flashed an older version, build and flash it again;
+  until then, replugging the card gives you another 18 minutes.
 - Reading or writing the card with `ms2131.py` during a 1440p capture makes it tear briefly while it locks again.
 
 After a capture, `./patch_1440p.py log` shows what the genlock did; please add it to a bug report.
@@ -115,8 +116,7 @@ python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator
 
 - Real 1440p for other firmware builds. This needs someone with a card on that build to help test; open an issue if
   that is you
-- Try the 18-minute fix on a card with a capture of more than 18 minutes, and find out what caused the corrections
-  with the Xbox
+- Find out what caused the 46 corrections in the first 10-minute capture with the Xbox
 - Follow up on the reports upstream: [ms213x_flash#4](https://github.com/steve-m/ms213x_flash/issues/4) (serial
   number lost on write, failed erase and verify reported as success) and
   [ms2131-1440p-firmware#1](https://github.com/danilobreda/ms2131-1440p-firmware/issues/1) (column filter, shorter
