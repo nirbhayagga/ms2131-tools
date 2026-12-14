@@ -30,7 +30,7 @@ import signal
 import sys
 import time
 
-IDS = {"0000345F:00002131": "MS2131", "0000534D:00002130": "MS213x boot ROM"}
+IDS = {"0000345F:00002131": "MS2131", "0000534D:00002130": "MS213x boot ROM", "0000534D:00002131": "MS213x boot ROM"}
 ID_2130 = "0000345F:00002130"   # a real MS2130 stick, or an MS2131 running open-ms2130
 FLASH_SIZE, PAGE, HDR = 0x10000, 256, 0x30
 
