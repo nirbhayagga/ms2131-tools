@@ -122,6 +122,21 @@ python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator
 
 ## Roadmap
 
+Next version of the 1440p firmware (v7):
+
+1. Free some room first: the stock start-up table spends about 550 bytes on zeros, and the size limit in `patch_1440p.py`
+   is about 100 bytes lower than what the boot ROM accepts.
+2. Sound: fewer clicks in the USB sound, by tuning the card's 48 kHz clock to the computer's.
+3. Sound: less hiss on the 3.5 mm output, by lowering the output gain instead of the level before it.
+4. Lower priority: correct colours for full-range (PC) RGB. Until then, keep the source on limited range.
+
+Later, if there is room:
+
+- Lower delay at 1080p60, with a single frame buffer as in [lowlat-capture](https://github.com/eumarcodev/lowlat-capture)
+- Detect copy protection (HDCP), recover from a weak HDMI signal, and show 1080i at full height
+
+Also open:
+
 - Real 1440p for other firmware builds. This needs someone with a card on that build to help test; open an issue if
   that is you
 - Find out what caused the 46 corrections in the first 10-minute capture with the Xbox
