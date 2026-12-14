@@ -298,6 +298,99 @@ def routine(org):
     return a.assemble()
 
 
+# The factory start-up code clears IRAM and then runs a table of start values for the RAM: entries of
+# [type << 6 | count (bit 5: count has a second byte)] [address] [values], and a 0 at the end. More than half of the
+# entries only hold zeros. shrink() drops those and clears the same XDATA addresses with a short loop instead.
+INIT, INIT_END, STARTUP, LOADER = 0x291A, 0x2E8A, 0xA781, 0xA7C8
+STARTUP_CODE = bytes.fromhex("787fe4f6d8fd75814b02a7c8")   # clear IRAM 7f-01, set SP, ljmp LOADER
+LOADER_CODE = bytes.fromhex("90291ae47e019360bc")
+
+
+def init_entries(table):
+    """Splits a start-up table (without its closing 0) into (raw bytes, type, address, values)."""
+    out, i = [], 0
+    while i < len(table):
+        start, b = i, table[i]
+        kind, count, addr = b >> 6, b & 0x3F, None
+        i += 1
+        if kind != 3:                                       # 3: bits, one byte each, bit 7 is the value
+            if b & 0x20:
+                count = (b & 0x1F) << 8 | table[i]
+                i += 1
+            size = 2 if kind == 1 else 1                    # 1: XDATA, 0: IRAM
+            addr = int.from_bytes(table[i:i + size], "big")
+            i += size
+        if not count or kind == 2 or i + count > len(table):
+            sys.exit("Unexpected entry in the start-up table")
+        out.append((bytes(table[start:i + count]), kind, addr, bytes(table[i:i + count])))
+        i += count
+    return out
+
+
+def shrink_table(table):
+    """Returns the table without the entries that only hold zeros, and the XDATA ranges (start, length) to clear."""
+    keep, cover, zero, iram = bytearray(), set(), set(), set()
+    for raw, kind, addr, values in init_entries(table):
+        if kind == 1:
+            span = set(range(addr, addr + len(values)))
+            if cover & span:
+                sys.exit("The start-up table sets an address twice")
+            cover |= span
+            if not any(values):
+                zero |= span
+                continue
+        else:                                               # IRAM bits as byte * 8 + bit; 1-7f are already cleared
+            bits = ({0x100 | v & 0x7F for v in values} if kind == 3
+                    else {(addr + i) * 8 + b for i in range(len(values)) for b in range(8)})
+            clear = not any(v & 0x80 for v in values) if kind == 3 else not any(values)
+            if clear and not bits & iram and 8 <= min(bits) and max(bits) < 0x400:
+                continue
+            iram |= bits
+        keep += raw
+    ranges = []
+    for addr in sorted(zero):                               # addresses set by a kept entry may be cleared before it
+        if ranges and len(ranges[-1]) < 255 and all(x in cover for x in range(ranges[-1][-1], addr)):
+            new = range(ranges[-1][0], addr + 1)
+            if len(new) <= 255:
+                ranges[-1] = new
+                continue
+        ranges.append(range(addr, addr + 1))
+    return bytes(keep), [(r[0], len(r)) for r in ranges]
+
+
+def clear_loop(org, ranges):
+    a = Asm(org)
+    a.emit(0x90, ("hi", "TAB"), ("lo", "TAB"))              # mov dptr,#TAB
+    a.label("NEXT")
+    a.emit(0xE4, 0x93, 0x60, ("rel", "END"), 0xFF, 0xA3)    # r7 = length, 0: done
+    a.emit(0xE4, 0x93, 0xFA, 0xA3, 0xE4, 0x93, 0xF8, 0xA3)  # r2:r0 = address
+    a.emit(0xC0, 0x82, 0xC0, 0x83, 0x88, 0x82, 0x8A, 0x83, 0xE4)   # push dptr; mov dpl,r0; mov dph,r2; clr a
+    a.label("CLR")
+    a.emit(0xF0, 0xA3, 0xDF, ("rel", "CLR"))                # movx @dptr,a; inc dptr; djnz r7,CLR
+    a.emit(0xD0, 0x83, 0xD0, 0x82, 0x80, ("rel", "NEXT"))
+    a.label("END")
+    a.emit(0x02, LOADER >> 8, LOADER & 0xFF)
+    a.label("TAB")
+    for start, length in ranges:
+        a.emit(length, start >> 8, start & 0xFF)
+    a.emit(0)
+    return a.assemble()[0]
+
+
+def shrink(fw):
+    """Makes room inside the code. Returns the free range (ROM addresses), filled with ff."""
+    rom = memoryview(fw)[HDR:]
+    if (rom[0:3] != b"\x02" + STARTUP.to_bytes(2, "big") or rom[STARTUP:STARTUP + len(STARTUP_CODE)] != STARTUP_CODE
+            or rom[LOADER:LOADER + len(LOADER_CODE)] != LOADER_CODE or rom[INIT_END - 1] != 0):
+        sys.exit("The start-up code is not the expected one")
+    table, ranges = shrink_table(bytes(rom[INIT:INIT_END - 1]))
+    loop = INIT + len(table) + 1
+    new = table + b"\0" + clear_loop(loop, ranges)
+    rom[INIT:INIT_END] = new.ljust(INIT_END - INIT, b"\xff")
+    rom[STARTUP + 10:STARTUP + 12] = loop.to_bytes(2, "big")
+    return INIT + len(new), INIT_END
+
+
 def build(image):
     ok, text = check(image)
     if not ok:
@@ -315,6 +408,8 @@ def build(image):
     fw[HDR + CALL_SITE + 1:HDR + CALL_SITE + 3] = CODE_LEN.to_bytes(2, "big")
     fw[HDR + WD_SITE:HDR + WD_SITE + 3] = b"\x02" + labels["WD"].to_bytes(2, "big")
     fw[HDR + TIMING:HDR + TIMING + 21] = NEW_TIMING
+    free = shrink(fw)                                       # moves the timing record, so after it
+    print(f"Free for more code: {free[1] - free[0]} bytes at ROM {free[0]:#06x}")
     fw[2:4] = length.to_bytes(2, "big")
     header = sum(b for i, b in enumerate(fw[:HDR]) if i >= 2 and not 0x0C <= i <= 0x0F) & 0xFFFF
     end = HDR + length

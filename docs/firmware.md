@@ -69,6 +69,8 @@ what belongs to this build and what was found on top of it.
 | Output watchdog, skipped while the single buffer is active | `0xa12a` |
 | 2560x1440 output timing record | `0x2b49` (RAM copy at XDATA `0x2126`) |
 | New routine | `0xf915`, 644 bytes |
+| Table of start values for the RAM, shortened by the patch | `0x291a`-`0x2e89`; free from `0x2caa` (480 bytes) |
+| Start-up code; its last jump now goes to a loop that clears RAM | `0xa781` |
 
 | XDATA | Content |
 |---|---|
