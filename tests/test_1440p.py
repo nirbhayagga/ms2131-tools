@@ -128,6 +128,8 @@ class Cpu:
             elif op == 0xE5: self.a = self.get(b1); n = pc + 2
             elif op == 0xF5: self.put(b1, self.a); n = pc + 2
             elif op == 0x75: self.put(b1, b2); n = pc + 3
+            elif op == 0xC0: self.sfr[0x81] += 1; self.ram[self.sfr[0x81]] = self.get(b1); n = pc + 2
+            elif op == 0xD0: self.put(b1, self.ram[self.sfr[0x81]]); self.sfr[0x81] -= 1; n = pc + 2
             elif op == 0x60: n = pc + 2 + (rel(b1) if self.a == 0 else 0)
             elif op == 0x70: n = pc + 2 + (rel(b1) if self.a else 0)
             elif op == 0x40: n = pc + 2 + (rel(b1) if self.c else 0)
@@ -344,6 +346,65 @@ class RoutineTest(unittest.TestCase):
         frames = [f for f, _ in entries]
         self.assertEqual(frames, sorted(frames))
         self.assertEqual(self.cpu.x[p.S_FRAME] | self.cpu.x[p.S_FRAME + 1] << 8, self.starts)
+
+
+def entry(rng, kind, addr, values):
+    n = len(values)
+    if kind == 3:
+        return bytes([0xC0 | n]) + values
+    head = bytes([kind << 6 | 0x20 | n >> 8, n & 255]) if n > 31 or rng.random() < 0.2 else bytes([kind << 6 | n])
+    return head + addr.to_bytes(2 if kind == 1 else 1, "big") + values
+
+
+def load(table, x, ram):
+    """What the factory start-up code does with its table."""
+    for _, kind, addr, values in p.init_entries(table):
+        for i, v in enumerate(values):
+            if kind == 3:
+                byte, mask = 0x20 | (v & 0x7F) >> 3, 1 << (v & 7)
+                ram[byte] = ram[byte] | mask if v & 0x80 else ram[byte] & ~mask & 255
+            elif kind == 1:
+                x[addr + i] = v
+            else:
+                ram[addr + i] = v
+
+
+class ShrinkTest(unittest.TestCase):
+    def test_memory_is_the_same(self):
+        """The short table plus the clear loop leave the same memory as the factory table, and touch nothing else."""
+        rng = random.Random(1)
+        for _ in range(60):
+            table, addr = bytearray(), rng.choice((0, 0x1000))
+            for _ in range(rng.randrange(1, 50)):
+                kind, n = rng.choice((0, 1, 1, 1, 1, 3)), rng.choice((1, 1, 2, 4, 31, 64, 300))
+                zero = rng.random() < 0.6
+                if kind == 1:
+                    addr += rng.choice((0, 0, 0, 1, 40))
+                    table += entry(rng, 1, addr, bytes(n) if zero else rng.randbytes(n))
+                    addr += n
+                elif kind == 0:
+                    table += entry(rng, 0, rng.randrange(0x30, 0x7C), bytes(n % 4 + 1) if zero else rng.randbytes(n % 4 + 1))
+                else:
+                    table += entry(rng, 3, None, bytes([rng.randrange(0x80) | (0 if zero else 0x80)]))
+            before = {i: rng.randrange(256) for i in range(0x5000)}
+            x1, ram1, ram2 = dict(before), bytearray(256), bytearray(256)
+            load(table, x1, ram1)
+            keep, ranges = p.shrink_table(bytes(table))
+            cpu = Cpu()
+            cpu.x = dict(before)
+            loop = p.clear_loop(ORG, ranges)
+            cpu.code[ORG:ORG + len(loop)] = loop
+            self.assertEqual(cpu.run(limit=200000), p.LOADER)
+            load(keep, cpu.x, ram2)
+            self.assertEqual((cpu.x, ram2), (x1, ram1))
+
+    def test_address_set_twice_is_refused(self):
+        with self.assertRaises(SystemExit):
+            p.shrink_table(bytes.fromhex("41100005" "41100000"))
+
+    def test_other_start_up_code_is_refused(self):
+        with self.assertRaises(SystemExit):
+            p.shrink(bytearray(0x10000))
 
 
 if __name__ == "__main__":
