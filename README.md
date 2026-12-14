@@ -49,7 +49,7 @@ Re-plug the card to start the new firmware. To go back, write `original.bin` the
 | `--maker` | USB manufacturer name | 12 characters |
 | `--hdmi` | monitor name the HDMI source shows | 13 characters |
 | `--no-sharpen` | sharpening off for YUYV (MJPEG has none) | |
-| `--audio-48k` | source may only send 48 kHz 16-bit stereo | |
+| `--audio-48k` | source may only send 48 kHz 16-bit stereo; does not fix missing sound | |
 | `--no-4k` | source is no longer offered 4K | |
 
 Cards with an HDMI output pass the identity of the connected monitor on to the source. On the test card the source saw
@@ -58,6 +58,14 @@ Sharpening only concerns the video sent over USB.
 
 `write` reads the flash twice first, verifies every byte afterwards, retries, and puts the old firmware back if it
 cannot finish. If the USB connection drops, it waits for the card and checks the flash before erasing anything.
+
+If there is no sound, none of these options will bring it back. Check this first:
+
+- On the source, the card has to be the selected sound output. Its name is the monitor name above.
+- Try it with nothing on the HDMI output. With a monitor connected, the source sees that monitor, and may send no sound if
+  the monitor has no speakers.
+- On the computer, `alsamixer` (F6 picks the card, F4 shows capture) must not show the capture level muted or at 0.
+- Write `original.bin` back. If there is still no sound, the patch is not the cause.
 
 `./capture-view` plays the card's sound through the default output; add `--mute` for picture only. `--help` lists the
 other options. It needs `ffplay`, and PipeWire for sound.
