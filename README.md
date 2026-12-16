@@ -3,7 +3,7 @@
 [![tests](https://github.com/nirbhayagga/ms2131-tools/actions/workflows/tests.yml/badge.svg)](https://github.com/nirbhayagga/ms2131-tools/actions/workflows/tests.yml)
 
 Back up, rename and tune cheap USB 3 HDMI capture cards built on the **MacroSilicon MS2131** (`345f:2131`).
-Linux, Python 3, no packages to install.
+Linux, Python 3, no packages to install (only `audiocheck.py` needs numpy).
 
 - Change the USB video, audio and manufacturer names, and the monitor name the HDMI source sees
 - Turn off the sharpening filter the chip applies to YUYV video
@@ -11,6 +11,7 @@ Linux, Python 3, no packages to install.
 - Stop offering 4K modes
 - Capture real 2560x1440 at 30 fps instead of an enlarged 1920x1080 picture (experimental, one firmware build)
 - `capture-view`: a low-latency window with picture and sound, without OBS
+- `audiocheck.py`: test tones that show swapped channels, gaps, clicks and clock errors in the card's sound
 
 ![Crop of a 2560x1440 test pattern captured as YUYV, without and with the 1440p patch](docs/before-after.png)
 
@@ -75,6 +76,29 @@ If there is no sound, none of these options will bring it back. Check this first
 `./capture-view` plays the card's sound through the default output; add `--mute` for picture only. `--help` lists the
 other options. It needs `ffplay`, and PipeWire for sound.
 
+## Checking sound
+
+`audiocheck.py` plays nothing itself. It makes a test file and checks a recording of it for swapped or mixed channels,
+gaps, clicks and the clock difference between the source and the recording. `check` needs numpy, and video files need
+ffmpeg.
+
+```
+./audiocheck.py make tones.mp4                  # 5 minutes: 997 Hz left, 1499 Hz right, -20 dBFS, black picture
+./audiocheck.py make tones.wav --seconds 60     # sound only
+```
+
+Play `tones.mp4` on the source (for example from a USB stick on a console) with its volume at 100%. Record the card's
+sound for the whole time with OBS, or with ffmpeg, using the `hw:N` that `./ms2131.py doctor` shows:
+
+```
+ffmpeg -f alsa -channels 2 -sample_rate 48000 -i hw:2 -t 310 recording.wav
+./audiocheck.py check recording.wav             # OBS recordings (.mkv, .mp4) work too
+```
+
+`check` skips silence before and after the tones, and their first and last 0.5 s. For each channel it shows the
+frequency, the clock error in ppm (+ means the source runs fast against the recording), the level, how much of the other
+tone leaks in, and the time of every gap (10 ms or longer) and click. It ends with OK, or FAIL and the problems.
+
 ## Real 1440p at 30 fps
 
 The factory firmware offers 2560x1440, but stores every picture as 1920x1080 and enlarges it. `patch_1440p.py` changes
@@ -123,6 +147,7 @@ After a capture, `./patch_1440p.py log` shows what the genlock did; please add i
 python3 tests/test_write.py            # simulated card, no hardware needed
 python3 tests/test_patch.py
 python3 tests/test_doctor.py           # fake /sys and /proc
+python3 tests/test_audiocheck.py       # generated tones; skipped without numpy
 python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator, about a minute and a half
 ```
 
