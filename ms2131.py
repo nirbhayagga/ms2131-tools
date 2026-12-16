@@ -33,6 +33,7 @@ import time
 IDS = {"0000345F:00002131": "MS2131", "0000534D:00002130": "MS213x boot ROM", "0000534D:00002131": "MS213x boot ROM"}
 ID_2130 = "0000345F:00002130"   # a real MS2130 stick, or an MS2131 running open-ms2130
 FLASH_SIZE, PAGE, HDR = 0x10000, 256, 0x30
+SERIAL = slice(0xFC40, 0xFC48)  # the card's own serial number, one digit (0-9) per byte, after the code
 
 
 def ioc(nr, size):  # _IOC(READ|WRITE, 'H', nr, size)
@@ -297,6 +298,17 @@ def patch(args):
     info(bytes(fw))
 
 
+def keep_serial(image, old):
+    """Copy the card's serial number into an image that has none (e.g. one built elsewhere), so the write
+    doesn't erase it. An image that has its own bytes there is written as it is."""
+    serial = old[SERIAL]
+    end = HDR + int.from_bytes(image[2:4], "big") + 4
+    if image[SERIAL] != b"\xff" * 8 or not all(b <= 9 for b in serial) or end > SERIAL.start:
+        return image
+    print("Keeping the card's serial number (the image has none)")
+    return image[:SERIAL.start] + serial + image[SERIAL.stop:]
+
+
 def flash(card, target):
     """Program target, up to 3 times. Never erases before checking what is on the flash after a USB error."""
     lost = False
@@ -343,6 +355,7 @@ def write(path, card=None, allow_hub=False, allow_2130=False):
         sys.exit(f"USB error while reading the card ({e}), nothing was written. Re-plug the card and try again.")
     if not same:
         sys.exit("The two reads differ, nothing was written. Re-plug the card and try again.")
+    image = keep_serial(image, old)
     if old == image:
         print("The card already has this image")
         return 0

@@ -41,7 +41,8 @@ Plug the card **straight into the computer**, not into a hub, and close everythi
 ./ms2131.py write new.bin --yes        # about 5 minutes, do not unplug
 ```
 
-Re-plug the card to start the new firmware. To go back, write `original.bin` the same way.
+Re-plug the card to start the new firmware. To go back, write `original.bin` the same way. The card's own serial
+number sits after the code; `write` copies it into an image that has none there (for example one built elsewhere).
 
 | Option | Effect | Limit |
 |---|---|---|

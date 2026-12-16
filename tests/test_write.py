@@ -127,6 +127,26 @@ class WriteTest(unittest.TestCase):
         self.assertIn("nothing was written", str(e.exception.code))
         self.assertEqual((sim.erases, bytes(sim.flash)), (0, OLD))
 
+    def test_serial_is_kept(self):
+        # The card's own serial sits after the code; an image built elsewhere has none there
+        sim = Sim()
+        sim.flash[ms2131.SERIAL] = bytes([3, 1, 4, 1, 5, 9, 2, 6])
+        want = bytearray(NEW)
+        want[ms2131.SERIAL] = sim.flash[ms2131.SERIAL]
+        self.check(sim, 0, bytes(want), 1)
+
+    def test_image_with_its_own_serial_is_written_as_it_is(self):
+        sim = Sim()
+        sim.flash[ms2131.SERIAL] = bytes([3, 1, 4, 1, 5, 9, 2, 6])
+        image = bytearray(NEW)
+        image[ms2131.SERIAL] = bytes(8)
+        self.assertEqual(ms2131.keep_serial(bytes(image), bytes(sim.flash)), bytes(image))
+
+    def test_no_serial_on_the_card(self):
+        old = bytearray(OLD)
+        old[ms2131.SERIAL] = b"\x12" * 8  # not digits: leave the image alone
+        self.assertEqual(ms2131.keep_serial(NEW, bytes(old)), NEW)
+
     def test_hub_is_refused(self):
         sim = Sim(hub=True)
         with self.assertRaises(SystemExit):
