@@ -8,6 +8,8 @@
                                   build a modified image, offline
     ms2131.py write <file.bin> --yes [--allow-hub] [--allow-2130]
                                   erase, program and verify the flash; puts the old content back on failure
+    ms2131.py doctor [--flash]    check the setup: card, permission, USB speed, hub, video and sound devices.
+                                  Only reads /sys and /proc; --flash also reads the flash twice and shows its info
 
 --video / --audio  USB device names, up to 15 characters
 --maker            USB manufacturer name, up to 12 characters
@@ -34,10 +36,26 @@ IDS = {"0000345F:00002131": "MS2131", "0000534D:00002130": "MS213x boot ROM", "0
 ID_2130 = "0000345F:00002130"   # a real MS2130 stick, or an MS2131 running open-ms2130
 FLASH_SIZE, PAGE, HDR = 0x10000, 256, 0x30
 SERIAL = slice(0xFC40, 0xFC48)  # the card's own serial number, one digit (0-9) per byte, after the code
+SYS, DEV, PROC = "/sys", "/dev", "/proc"  # the tests point these at a fake tree
 
 
 def ioc(nr, size):  # _IOC(READ|WRITE, 'H', nr, size)
     return (3 << 30) | (size << 16) | (ord("H") << 8) | nr
+
+
+def hidraw_devices():
+    """(sysfs path, uevent text) of every hidraw node."""
+    out = []
+    for path in sorted(glob.glob(SYS + "/class/hidraw/hidraw*")):
+        with open(path + "/device/uevent") as f:
+            out.append((path, f.read()))
+    return out
+
+
+def behind_hub(path):
+    """True if the sysfs node is behind a USB hub: its USB port path is like 4-1.4, not 4-1."""
+    port = re.findall(r"/(\d+-[\d.]+)(?=/)", os.path.realpath(path))
+    return bool(port) and "." in port[-1]
 
 
 def pick(devices, allow_2130=False):
@@ -59,17 +77,14 @@ class Card:
         self.open()
 
     def open(self):
-        paths = sorted(glob.glob("/sys/class/hidraw/hidraw*"))
-        name, path = pick([(p, open(p + "/device/uevent").read()) for p in paths], self.allow_2130)
-        node = "/dev/" + os.path.basename(path)
+        name, path = pick(hidraw_devices(), self.allow_2130)
+        node = f"{DEV}/{os.path.basename(path)}"
         try:
             self.fd = os.open(node, os.O_RDWR)
         except PermissionError:
             sys.exit(f"{name} is at {node}, but you may not open it. Install 70-ms2131.rules and re-plug.")
         print(f"Found {name} at {node}")
-        # USB port path such as 4-1 (direct) or 4-1.4 (port 4 of a hub)
-        port = re.findall(r"/(\d+-[\d.]+)/", os.path.realpath(path))
-        self.behind_hub = bool(port) and "." in port[-1]
+        self.behind_hub = behind_hub(path)
 
     def reconnect(self):
         """After a USB error: drop the dead handle and wait for the card to come back."""
@@ -372,6 +387,113 @@ def write(path, card=None, allow_hub=False, allow_2130=False):
     return 3
 
 
+def sysfs(path):
+    """Contents of a small sysfs or procfs file, or None."""
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def usb_device(path):
+    """sysfs directory of the USB device a sysfs node belongs to: the nearest one up that has a speed."""
+    path, top = os.path.realpath(path), os.path.realpath(SYS)
+    while path.startswith(top + "/"):
+        if os.path.isfile(path + "/speed"):
+            return path
+        path = os.path.dirname(path)
+    return None
+
+
+def on_device(pattern, usb):
+    """Names (such as video2) of the sysfs class entries whose device sits on the USB device usb, in number order."""
+    found = [p for p in glob.glob(pattern) if usb and os.path.realpath(p + "/device").startswith(usb + "/")]
+    return [os.path.basename(p) for p in sorted(found, key=lambda p: int(re.search(r"\d+$", p).group()))]
+
+
+def diagnose():
+    """Check the setup from sysfs and procfs only, without talking to the card. Return the card's hidraw sysfs path
+    (None if there is no card) and a list of (level, check, text), level being OK, WARN or FAIL."""
+    devices = hidraw_devices()
+    try:
+        name, path = pick(devices, allow_2130=True)
+    except SystemExit:
+        return None, [("FAIL", "card", "no MS2131 found. Plug it in; lsusb should list 345f:2131")]
+    vid, pid = re.search(r"HID_ID=\w+:0000(\w{4}):0000(\w{4})", dict(devices)[path]).groups()
+    node, usb_id = f"{DEV}/{os.path.basename(path)}", f"{vid}:{pid}".lower()
+    if name == "MS2131":
+        out = [("OK", "card", f"MS2131 ({usb_id}) at {node}")]
+    elif name == "MS213x boot ROM":
+        out = [("FAIL", "card", f"MS213x boot ROM ({usb_id}) at {node}: recovery mode, the flash is blank or not "
+                                "valid. Write your backup: ./ms2131.py write original.bin --yes")]
+    else:
+        out = [("WARN", "card", f"{usb_id} at {node}: an MS2131 running open-ms2130, or a real MS2130 stick. write "
+                                "needs --allow-2130, and only for an MS2131")]
+
+    if not os.path.exists(node):
+        out.append(("FAIL", "permission", f"{node} does not exist. Re-plug the card"))
+    elif os.access(node, os.R_OK | os.W_OK):
+        out.append(("OK", "permission", f"you may read and write {node}"))
+    else:
+        out.append(("FAIL", "permission", f"you may not open {node}. Install the udev rule: sudo install -m 644 "
+                                          "70-ms2131.rules /etc/udev/rules.d/ && sudo udevadm control --reload, "
+                                          "then re-plug the card"))
+
+    usb = usb_device(path)
+    speed = sysfs(usb + "/speed") if usb else None
+    if not speed or not re.fullmatch(r"[\d.]+", speed):
+        out.append(("WARN", "USB speed", "could not find the card's USB device in /sys"))
+    elif float(speed) >= 5000:
+        out.append(("OK", "USB speed", f"USB 3, {speed} Mb/s"))
+    else:
+        out.append(("WARN", "USB speed", f"USB 2, {speed} Mb/s: 1440p and 1080p60 raw need a USB 3 port and cable"))
+
+    if behind_hub(path):
+        out.append(("WARN", "hub", "the card is behind a USB hub. Plug it straight into the computer for backup and "
+                                   "write"))
+    else:
+        out.append(("OK", "hub", "no USB hub in between"))
+
+    videos = on_device(SYS + "/class/video4linux/video[0-9]*", usb)
+    first = [v for v in videos if sysfs(f"{SYS}/class/video4linux/{v}/index") in ("0", None)] or videos
+    if first:
+        out.append(("OK", "video", f"{DEV}/{first[0]}"))
+    else:
+        out.append(("WARN", "video", "no video device for the card. Re-plug it; lsmod should list uvcvideo"))
+
+    cards = on_device(SYS + "/class/sound/card[0-9]*", usb)
+    if cards:
+        n = cards[0][4:]
+        alsa = sysfs(f"{PROC}/asound/card{n}/id")
+        out.append(("OK", "sound", f"hw:{n}" + (f" (hw:CARD={alsa})" if alsa else "")))
+    else:
+        out.append(("WARN", "sound", "no sound device for the card. Re-plug it; lsmod should list snd_usb_audio"))
+    return path, out
+
+
+def doctor(flash=False):
+    """Print one line per check. With flash, also read the flash twice and show its info. 0 if nothing failed."""
+    path, results = diagnose()
+    for level, what, text in results:
+        print(f"{level:<4}  {what:<10}  {text}")
+    failed = any(level == "FAIL" for level, _, _ in results)
+    if not flash or path is None:
+        return int(failed)
+    try:
+        card = Card(allow_2130=True)
+        card.setup_spi()
+        first, second = card.read_flash("Read 1 of 2"), card.read_flash("Read 2 of 2")
+    except (OSError, SystemExit) as e:
+        print(f"FAIL  flash       could not read it: {e}")
+        return 1
+    if first != second:
+        print("FAIL  flash       the two reads differ. Re-plug the card and try again")
+        return 1
+    print("OK    flash       both reads match. Re-plug the card before using it\n")
+    return int(not info(first) or failed)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -390,6 +512,7 @@ def main():
     p.add_argument("--yes", action="store_true", required=True)
     p.add_argument("--allow-hub", action="store_true")
     p.add_argument("--allow-2130", action="store_true")
+    sub.add_parser("doctor").add_argument("--flash", action="store_true")
     args = ap.parse_args()
     if args.cmd == "backup":
         backup(args.output)
@@ -397,6 +520,8 @@ def main():
         sys.exit(0 if info(open(args.input, "rb").read()) else 1)
     elif args.cmd == "patch":
         patch(args)
+    elif args.cmd == "doctor":
+        sys.exit(doctor(args.flash))
     else:
         sys.exit(write(args.input, allow_hub=args.allow_hub, allow_2130=args.allow_2130))
 

@@ -35,6 +35,7 @@ Re-plug the card. The rule lets the logged-in user reach the card's control inte
 Plug the card **straight into the computer**, not into a hub, and close everything that uses it.
 
 ```
+./ms2131.py doctor                     # card found, permission, USB 3, hub, video and sound devices
 ./ms2131.py backup original.bin        # keep a copy somewhere else too
 ./ms2131.py patch original.bin new.bin --video "MS2131 Capture" --audio "MS2131 Audio" --hdmi "HDMI Monitor" \
     --no-sharpen --audio-48k --no-4k
@@ -43,6 +44,9 @@ Plug the card **straight into the computer**, not into a hub, and close everythi
 
 Re-plug the card to start the new firmware. To go back, write `original.bin` the same way. The card's own serial
 number sits after the code; `write` copies it into an image that has none there (for example one built elsewhere).
+
+`doctor` only looks at `/sys` and `/proc`, and prints OK, WARN or FAIL for each check with a hint. `doctor --flash`
+also reads the flash twice and shows what is on it, which takes a while.
 
 | Option | Effect | Limit |
 |---|---|---|
@@ -118,6 +122,7 @@ After a capture, `./patch_1440p.py log` shows what the genlock did; please add i
 ```
 python3 tests/test_write.py            # simulated card, no hardware needed
 python3 tests/test_patch.py
+python3 tests/test_doctor.py           # fake /sys and /proc
 python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator, about a minute and a half
 ```
 
