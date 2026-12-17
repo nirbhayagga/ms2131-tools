@@ -141,23 +141,37 @@ class Card:
             self.send(0xF8, 0x00, *data[off:off + 6])
 
     def program(self, image):
-        """Erase, wait until blank, program, read back. True if the flash now equals the image."""
+        """Erase, wait until blank, program, read back. True if the flash now equals the image.
+        open-ms2130 with keep-serial writes the card's serial number back right after the erase, so its page is
+        not waited for, and those 8 bytes are never programmed over (that would mix two serial numbers)."""
         blank, pages = b"\xff" * PAGE, range(0, len(image.rstrip(b"\xff")), PAGE)
+        serial_page = SERIAL.start - SERIAL.start % PAGE
+        last = max((a for a in pages if a != serial_page), default=0)
         print("Erasing")
         self.send(0xFE)
         deadline = time.monotonic() + 30
-        while not all(self.read_page(a) == blank for a in (pages[0], pages[-1])):
+        while not all(self.read_page(a) == blank for a in (0, last)):
             if time.monotonic() > deadline:
                 print("The flash did not go blank within 30 s")
                 return False
             time.sleep(0.2)
-        print(f"Programming {len(pages)} pages")
-        for addr in pages:
-            self.write_page(addr, image[addr:addr + PAGE])
+        data = {a: image[a:a + PAGE] for a in pages}
+        at = slice(SERIAL.start - serial_page, SERIAL.stop - serial_page)
+        if serial_page in data and self.read_page(serial_page)[at] != blank[at]:
+            page = bytearray(data[serial_page])
+            page[at] = blank[at]  # programming 0xFF changes nothing
+            data[serial_page] = bytes(page)
+        todo = [a for a in pages if a != serial_page or data[a] != blank]
+        print(f"Programming {len(todo)} pages")
+        for addr in todo:
+            self.write_page(addr, data[addr])
         back = self.read_flash("Verify")
-        bad = sum(a != b for a, b in zip(back, image))
+        bad = [i for i, (a, b) in enumerate(zip(back, image)) if a != b]
         if bad:
-            print(f"Verify failed: {bad} bytes differ")
+            print(f"Verify failed: {len(bad)} bytes differ")
+            if all(SERIAL.start <= i < SERIAL.stop for i in bad):
+                print("Only the serial number differs: the card's firmware puts its own serial number back after an\n"
+                      "erase, and this image has a different one")
         return not bad
 
     def read_flash(self, label):

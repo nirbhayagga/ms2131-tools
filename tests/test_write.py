@@ -25,8 +25,9 @@ class Sim(ms2131.Card):
     """Emulates the flash commands. Programming can only clear bits, like real NOR flash."""
 
     def __init__(self, bad_pages=0, drop_at=None, drop_in_verify=False, comes_back=True, dead_erase=False, hub=False,
-                 drop_in_read=False):
+                 drop_in_read=False, keeps_serial=False):
         self.flash, self.behind_hub, self.erases, self.alive = bytearray(OLD), hub, 0, True
+        self.keeps_serial = keeps_serial  # open-ms2130 with keep-serial: the erase puts the serial number back
         self.bad_pages, self.drop_at, self.drop_in_verify = bad_pages, drop_at, drop_in_verify
         self.comes_back, self.dead_erase, self.drop_in_read = comes_back, dead_erase, drop_in_read
         self.reply, self.buf, self.w, self.programmed = bytes(8), bytes(256), None, False
@@ -46,7 +47,10 @@ class Sim(ms2131.Card):
             self.erases += 1
             self.programmed = False
             if not self.dead_erase:
+                serial = bytes(self.flash[ms2131.SERIAL])
                 self.flash[:] = b"\xff" * 65536
+                if self.keeps_serial and all(b <= 9 for b in serial):
+                    self.flash[ms2131.SERIAL] = serial
         elif c[0] == 0xF7 and c[1]:
             if self.drop_in_read and not self.erases and addr == 0x8000:
                 self.drop_in_read = self.alive = False
@@ -146,6 +150,31 @@ class WriteTest(unittest.TestCase):
         old = bytearray(OLD)
         old[ms2131.SERIAL] = b"\x12" * 8  # not digits: leave the image alone
         self.assertEqual(ms2131.keep_serial(NEW, bytes(old)), NEW)
+
+    def test_firmware_that_keeps_the_serial(self):
+        # Happened on a real flash: the serial number's page never went blank, so the write and the restore failed
+        sim = Sim(keeps_serial=True)
+        sim.flash[ms2131.SERIAL] = bytes([3, 1, 4, 1, 5, 9, 2, 6])
+        want = bytearray(NEW)
+        want[ms2131.SERIAL] = sim.flash[ms2131.SERIAL]
+        self.check(sim, 0, bytes(want), 1)
+
+    def test_firmware_that_keeps_the_serial_and_an_image_with_another_one(self):
+        sim = Sim(keeps_serial=True)
+        sim.flash[ms2131.SERIAL] = bytes([3, 1, 4, 1, 5, 9, 2, 6])
+        old = bytes(sim.flash)
+        new = bytearray(NEW)
+        new[ms2131.SERIAL] = bytes([2, 7, 1, 8, 2, 8, 1, 8])
+        out = io.StringIO()
+        clock = iter(range(0, 10**6, 5))
+        with tempfile.NamedTemporaryFile() as f, contextlib.redirect_stdout(out), \
+                mock.patch.object(ms2131.time, "sleep"), mock.patch.object(ms2131.signal, "signal"), \
+                mock.patch.object(ms2131.time, "monotonic", lambda: next(clock)):
+            f.write(new)
+            f.flush()
+            self.assertEqual(ms2131.write(f.name, sim), 2)
+        self.assertEqual(bytes(sim.flash), old)
+        self.assertIn("Only the serial number differs", out.getvalue())
 
     def test_hub_is_refused(self):
         sim = Sim(hub=True)
