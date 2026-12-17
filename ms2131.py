@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Back up, rename, patch and flash a MacroSilicon MS2131 capture card (Linux, no dependencies).
 
-    ms2131.py backup <out.bin>    read the whole 64K flash twice, compare, check, save
+    ms2131.py backup <out.bin> [--allow-2130]
+                                  read the whole 64K flash twice, compare, check, save
     ms2131.py info <file.bin>     show checksums, build date, USB names and EDID of an image
     ms2131.py patch <in.bin> <out.bin> [--video NAME] [--audio NAME] [--maker NAME] [--hdmi NAME]
                                   [--no-sharpen] [--audio-48k] [--no-4k]
@@ -17,8 +18,8 @@
 --no-sharpen       turn off the sharpening filter used for YUYV capture
 --audio-48k        offer the HDMI source only 48 kHz 16-bit stereo, which is what USB delivers
 --no-4k            stop offering 4K modes to the HDMI source (the chip scales them down anyway)
---allow-2130       also write to a card that shows up as 345f:2130: only for an MS2131 running open-ms2130, to put
-                   your backup back. A real MS2130 stick has the same ID, and an MS2131 image would break it.
+--allow-2130       also use a card that shows up as 345f:2130: only for an MS2131 running open-ms2130, to back it up
+                   or put your backup back. A real MS2130 stick has the same ID, and an MS2131 image would break it.
 
 Protocol from https://github.com/steve-m/ms213x_flash (MIT).
 """
@@ -33,7 +34,8 @@ import sys
 import time
 
 IDS = {"0000345F:00002131": "MS2131", "0000534D:00002130": "MS213x boot ROM", "0000534D:00002131": "MS213x boot ROM"}
-ID_2130 = "0000345F:00002130"   # a real MS2130 stick, or an MS2131 running open-ms2130
+ID_2130 = "0000345F:00002130"   # a real MS2130 stick, or an MS2131 running an open-ms2130 MS2130 build
+OPEN_MAKER = "open-ms2130"      # USB manufacturer name of open-ms2130, whose MS2131 build keeps 345f:2131
 FLASH_SIZE, PAGE, HDR = 0x10000, 256, 0x30
 SERIAL = slice(0xFC40, 0xFC48)  # the card's own serial number, one digit (0-9) per byte, after the code
 SYS, DEV, PROC = "/sys", "/dev", "/proc"  # the tests point these at a fake tree
@@ -234,10 +236,10 @@ def info(fw):
     return ok
 
 
-def backup(path):
+def backup(path, allow_2130=False):
     if os.path.exists(path):
         sys.exit(f"{path} already exists, not overwriting it")
-    card = Card()
+    card = Card(allow_2130)
     card.setup_spi()
     first, second = card.read_flash("Read 1 of 2"), card.read_flash("Read 2 of 2")
     if first != second:
@@ -435,6 +437,13 @@ def usb_device(path):
     return None
 
 
+def open_firmware(name, path):
+    """True if the card (name and hidraw path as find_cards gives them) runs open-ms2130: the MS2130 build shows up
+    as 345f:2130, the MS2131 build as 345f:2131 with open-ms2130 as its manufacturer."""
+    usb = usb_device(path)
+    return name.startswith("345f:2130") or bool(usb) and sysfs(usb + "/manufacturer") == OPEN_MAKER
+
+
 def on_device(pattern, usb):
     """Names (such as video2) of the sysfs class entries whose device sits on the USB device usb, in number order."""
     found = [p for p in glob.glob(pattern) if usb and os.path.realpath(p + "/device").startswith(usb + "/")]
@@ -454,7 +463,10 @@ def diagnose():
     name, path = found[0]
     vid, pid = re.search(r"HID_ID=\w+:0000(\w{4}):0000(\w{4})", dict(devices)[path]).groups()
     node, usb_id = f"{DEV}/{os.path.basename(path)}", f"{vid}:{pid}".lower()
-    if name == "MS2131":
+    if name == "MS2131" and open_firmware(name, path):
+        out = [("OK", "card", f"MS2131 running open-ms2130 ({usb_id}) at {node}. Change its settings with "
+                              "open-ms2130-ctl; patch and patch_1440p.py are for the factory firmware")]
+    elif name == "MS2131":
         out = [("OK", "card", f"MS2131 ({usb_id}) at {node}")]
     elif name == "MS213x boot ROM":
         out = [("FAIL", "card", f"MS213x boot ROM ({usb_id}) at {node}: recovery mode, the flash is blank or not "
@@ -529,7 +541,9 @@ def doctor(flash=False):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("backup").add_argument("output")
+    p = sub.add_parser("backup")
+    p.add_argument("output")
+    p.add_argument("--allow-2130", action="store_true")
     sub.add_parser("info").add_argument("input")
     p = sub.add_parser("patch")
     p.add_argument("input")
@@ -547,7 +561,7 @@ def main():
     sub.add_parser("doctor").add_argument("--flash", action="store_true")
     args = ap.parse_args()
     if args.cmd == "backup":
-        backup(args.output)
+        backup(args.output, args.allow_2130)
     elif args.cmd == "info":
         sys.exit(0 if info(open(args.input, "rb").read()) else 1)
     elif args.cmd == "patch":

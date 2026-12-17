@@ -213,6 +213,13 @@ class PickTest(unittest.TestCase):
         with mock.patch.object(ms2131, "usb_device", lambda path: "/sys/devices/usb4/4-1"):
             self.assertEqual(ms2131.pick([self.MS2131, other]), ("MS2131", self.MS2131[0]))
 
+    def test_backup_takes_the_flag_it_asks_for(self):
+        # pick() tells the user to add --allow-2130, so backup must accept it
+        for argv, allow in ((["backup", "out.bin"], False), (["backup", "out.bin", "--allow-2130"], True)):
+            with mock.patch.object(sys, "argv", ["ms2131.py", *argv]), mock.patch.object(ms2131, "backup") as backup:
+                ms2131.main()
+            backup.assert_called_once_with("out.bin", allow)
+
     def test_nothing_found(self):
         with self.assertRaises(SystemExit) as e:
             ms2131.pick([self.MOUSE])

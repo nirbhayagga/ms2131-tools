@@ -9,6 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import ms2131  # noqa: E402
+import patch_1440p  # noqa: E402
 from test_write import image  # noqa: E402
 
 PCI = "devices/pci0000:00/0000:00:14.0"
@@ -49,9 +50,11 @@ class Tree:
         self.link(f"sys/class/hidraw/{name}", f"sys/{PCI}/{hid}/hidraw/{name}")
         self.file(f"dev/{name}")
 
-    def card(self, hid_id="0003:0000345F:00002131", port="4-1", speed="5000", video=True, sound=True):
+    def card(self, hid_id="0003:0000345F:00002131", port="4-1", speed="5000", video=True, sound=True,
+             maker="MACROSILICON"):
         usb = f"{PCI}/usb4/{port}"
         self.file(f"sys/{usb}/speed", speed)
+        self.file(f"sys/{usb}/manufacturer", maker)
         self.hidraw("hidraw3", f"usb4/{port}/{port}:1.4/0003:{hid_id[9:13]}:{hid_id[-4:]}.0007", hid_id)
         if video:
             for n, index in ((2, "0"), (3, "1")):  # UVC adds a metadata node too
@@ -125,6 +128,34 @@ class DoctorTest(unittest.TestCase):
         level, text = self.levels()["card"]
         self.assertEqual(level, "WARN")
         self.assertIn("open-ms2130", text)
+
+    def test_open_firmware_with_the_ms2131_id(self):
+        # The MS2131 build of open-ms2130 keeps 345f:2131; only its manufacturer name tells it apart
+        self.tree.card(maker="open-ms2130")
+        level, text = self.levels()["card"]
+        self.assertEqual(level, "OK")
+        self.assertIn("running open-ms2130", text)
+        self.assertEqual(self.run_doctor()[0], 0)
+
+    def test_1440p_log_refuses_open_firmware(self):
+        # open-ms2130 keeps no such genlock log, so log and target would only read and write unused RAM
+        for hid_id, maker in (("0003:0000345F:00002131", "open-ms2130"), ("0003:0000345F:00002130", "open-ms2130")):
+            with self.subTest(hid_id=hid_id):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                tree = Tree(tmp.name)
+                tree.card(hid_id=hid_id, maker=maker)
+                with mock.patch.object(ms2131, "SYS", tree.path("sys")), \
+                        mock.patch.object(ms2131, "Card", side_effect=AssertionError("opened the card")):
+                    with self.assertRaises(SystemExit) as e:
+                        patch_1440p.card_regs()
+                self.assertIn("runs open-ms2130", str(e.exception.code))
+
+    def test_1440p_log_opens_a_factory_card(self):
+        self.tree.card()
+        with mock.patch.object(ms2131, "Card", side_effect=RuntimeError("opened")):
+            with self.assertRaises(RuntimeError):
+                patch_1440p.card_regs()
 
     def test_two_cards(self):
         self.tree.card()

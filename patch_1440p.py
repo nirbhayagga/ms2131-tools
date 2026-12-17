@@ -326,7 +326,10 @@ CODES = {1: "big error, ignored once", 2: "big error, corrected", 3: "no input f
 
 
 def card_regs():
-    from ms2131 import Card
+    from ms2131 import Card, find_cards, hidraw_devices, open_firmware
+    if any(open_firmware(name, path) for name, path in find_cards(hidraw_devices(), allow_2130=True)):
+        sys.exit("This card runs open-ms2130, which has its own 1440p code (open-ms2130-ctl status shows it).\n"
+                 "log and target only work with the factory firmware patched by this script.")
     card = Card()
 
     def rd(addr):
