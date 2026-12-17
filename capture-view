@@ -14,6 +14,7 @@ import subprocess
 import sys
 
 USB_ID = ("345f", "2131")
+SYS = "/sys"  # the tests point this at a fake tree
 
 
 def usb_id(path):
@@ -26,7 +27,7 @@ def usb_id(path):
 
 
 def video_node():
-    for path in sorted(glob.glob("/sys/class/video4linux/video*")):
+    for path in sorted(glob.glob(SYS + "/class/video4linux/video*")):
         if usb_id(path) == USB_ID and open(path + "/index").read().strip() == "0":
             return "/dev/" + os.path.basename(path)
     sys.exit("No MS2131 capture card found")
@@ -34,7 +35,7 @@ def video_node():
 
 def audio_source():
     """PipeWire name of the card's audio input, or None."""
-    cards = {path.rsplit("card", 1)[1] for path in glob.glob("/sys/class/sound/card*") if usb_id(path) == USB_ID}
+    cards = {path.rsplit("card", 1)[1] for path in glob.glob(SYS + "/class/sound/card*") if usb_id(path) == USB_ID}
     try:
         objects = json.loads(subprocess.run(["pw-dump"], capture_output=True, check=True).stdout)
     except (OSError, subprocess.CalledProcessError, ValueError):

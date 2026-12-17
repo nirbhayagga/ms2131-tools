@@ -156,7 +156,8 @@ python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator
 
 ## Roadmap
 
-Next version of the 1440p firmware (v7):
+Next version of the 1440p firmware (v7), for cards that stay on the factory firmware.
+[open-ms2130](#open-firmware) already handles full-range RGB (item 4):
 
 1. Free some room first: the stock start-up table spends about 550 bytes on zeros, and the size limit in `patch_1440p.py`
    is about 100 bytes lower than what the boot ROM accepts.

@@ -18,6 +18,8 @@ jobs:
         run: python3 tests/test_patch.py
       - name: Doctor on a fake /sys
         run: python3 tests/test_doctor.py
+      - name: capture-view on a fake /sys
+        run: python3 tests/test_capture_view.py
       - name: Sound check on generated tones
         run: |
           pip install numpy
