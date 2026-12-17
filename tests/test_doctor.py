@@ -126,6 +126,14 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(level, "WARN")
         self.assertIn("open-ms2130", text)
 
+    def test_two_cards(self):
+        self.tree.card()
+        self.tree.file(f"sys/{PCI}/usb4/4-2/speed", "5000")
+        self.tree.hidraw("hidraw4", "usb4/4-2/4-2:1.4/0003:345F:2131.0008", "0003:0000345F:00002131")
+        level, text = self.levels()["card"]
+        self.assertEqual(level, "FAIL")
+        self.assertIn("2 capture cards plugged in", text)
+
     def test_no_permission(self):
         self.tree.card()
         with mock.patch.object(ms2131.os, "access", return_value=False):

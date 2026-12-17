@@ -58,13 +58,28 @@ def behind_hub(path):
     return bool(port) and "." in port[-1]
 
 
-def pick(devices, allow_2130=False):
-    """devices: (hidraw path, uevent text) pairs. Return (name, path) of the card to use, or exit with the reason."""
+def find_cards(devices, allow_2130=False):
+    """(name, hidraw path) of every capture card among devices, one per USB device."""
     ids = {**IDS, ID_2130: "345f:2130 (open-ms2130)"} if allow_2130 else IDS
+    found, seen = [], set()
     for path, uevent in devices:
         name = next((n for i, n in ids.items() if i in uevent), None)
-        if name:
-            return name, path
+        usb = usb_device(path) or path
+        if name and usb not in seen:
+            seen.add(usb)
+            found.append((name, path))
+    return found
+
+
+def pick(devices, allow_2130=False):
+    """devices: (hidraw path, uevent text) pairs. Return (name, path) of the card to use, or exit with the reason.
+    With more than one card plugged in it exits too, so that a write can't go to the wrong one."""
+    found = find_cards(devices, allow_2130)
+    if len(found) > 1:
+        sys.exit(f"Found {len(found)} capture cards ({', '.join(os.path.basename(p) for _, p in found)}). "
+                 "Unplug all but the one to use.")
+    if found:
+        return found[0]
     if any(ID_2130 in uevent for _, uevent in devices):
         sys.exit("Found a 345f:2130 device: a real MS2130 stick, or an MS2131 running open-ms2130. An MS2131 image\n"
                  "would break a real MS2130. Only if this is your MS2131 running open-ms2130, add --allow-2130.")
@@ -430,10 +445,13 @@ def diagnose():
     """Check the setup from sysfs and procfs only, without talking to the card. Return the card's hidraw sysfs path
     (None if there is no card) and a list of (level, check, text), level being OK, WARN or FAIL."""
     devices = hidraw_devices()
-    try:
-        name, path = pick(devices, allow_2130=True)
-    except SystemExit:
+    found = find_cards(devices, allow_2130=True)
+    if len(found) > 1:
+        return None, [("FAIL", "card", f"{len(found)} capture cards plugged in "
+                                       f"({', '.join(os.path.basename(p) for _, p in found)}). Unplug all but one")]
+    if not found:
         return None, [("FAIL", "card", "no MS2131 found. Plug it in; lsusb should list 345f:2131")]
+    name, path = found[0]
     vid, pid = re.search(r"HID_ID=\w+:0000(\w{4}):0000(\w{4})", dict(devices)[path]).groups()
     node, usb_id = f"{DEV}/{os.path.basename(path)}", f"{vid}:{pid}".lower()
     if name == "MS2131":

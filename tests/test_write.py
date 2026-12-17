@@ -200,6 +200,19 @@ class PickTest(unittest.TestCase):
         self.assertIn("--allow-2130", str(e.exception.code))
         self.assertEqual(ms2131.pick([self.MOUSE, self.OPEN], allow_2130=True)[1], self.OPEN[0])
 
+    def test_two_cards_are_refused(self):
+        other = ("/sys/class/hidraw/hidraw7", self.MS2131[1])
+        with mock.patch.object(ms2131, "usb_device", lambda path: None):
+            for devices in ([self.MS2131, self.MOUSE, other], [self.ROM, other]):
+                with self.assertRaises(SystemExit) as e:
+                    ms2131.pick(devices)
+                self.assertIn("Found 2 capture cards", str(e.exception.code))
+
+    def test_one_card_with_two_hid_nodes(self):
+        other = ("/sys/class/hidraw/hidraw7", self.MS2131[1])
+        with mock.patch.object(ms2131, "usb_device", lambda path: "/sys/devices/usb4/4-1"):
+            self.assertEqual(ms2131.pick([self.MS2131, other]), ("MS2131", self.MS2131[0]))
+
     def test_nothing_found(self):
         with self.assertRaises(SystemExit) as e:
             ms2131.pick([self.MOUSE])
