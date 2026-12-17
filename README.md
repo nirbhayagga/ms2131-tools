@@ -142,6 +142,24 @@ After a capture, `./patch_1440p.py log` shows what the genlock did; please add i
 - Storing all 2560 columns uses most of the memory bandwidth: a 1440p60 source needs about 344 Mpx/s, and they found
   about 355 fine and 390 broken. Keep the source at 60 Hz.
 
+## Open firmware
+
+[open-ms2130](https://github.com/columna1/open-ms2130) is a replacement firmware written from scratch (MIT), and it
+also builds for the MS2131 (`make BOARD=ms2131`, experimental, tested on one card so far). Among other things it
+captures 2560x1440 1:1 at 30, 25, 20 and 15 fps, converts full-range RGB correctly, passes the monitor's EDID on
+through HDMI OUT, and changes its settings live with `open-ms2130-ctl`. Its README lists what is tested.
+
+These tools work with it:
+
+- Back up first with `./ms2131.py backup original.bin`: it keeps the card's serial number, which `ms213x_flash -r`
+  misses.
+- `./ms2131.py write open_ms2130.bin --yes` installs it, and `./ms2131.py write original.bin --yes` goes back.
+- `doctor` says when the card runs open-ms2130. `patch`, `patch_1440p.py` and its `log` are for the factory firmware
+  only.
+
+Don't flash the MS2130 build onto an MS2131: HDMI OUT stays dead with it, and the card then shows up as `345f:2130`,
+which `backup` and `write` only accept with `--allow-2130`.
+
 ## How it works
 
 [docs/firmware.md](docs/firmware.md) has the firmware layout and the HID commands.
@@ -150,6 +168,7 @@ After a capture, `./patch_1440p.py log` shows what the genlock did; please add i
 python3 tests/test_write.py            # simulated card, no hardware needed
 python3 tests/test_patch.py
 python3 tests/test_doctor.py           # fake /sys and /proc
+python3 tests/test_capture_view.py     # fake /sys, ffplay and pw-dump mocked
 python3 tests/test_audiocheck.py       # generated tones; skipped without numpy
 python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator, about a minute and a half
 ```
