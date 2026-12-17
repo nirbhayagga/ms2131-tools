@@ -8,6 +8,9 @@
     audiocheck.py check <recording>
                                   per channel: frequency, level, crosstalk, gaps and clicks; swapped or mixed
                                   channels; clock error in ppm. Reads WAV, and with ffmpeg anything else (mp4, mkv...)
+    audiocheck.py check <new.wav> --record hw:N [--seconds 310]
+                                  first record the card's sound into new.wav with ffmpeg (Ctrl-C stops early),
+                                  then check it
 
 Play the tone file on the HDMI source, record the card's sound with OBS or ffmpeg, then check the recording. Silence
 before and after the tone is ignored, and so are the first and last 0.5 s of the tone. check needs numpy.
@@ -263,6 +266,30 @@ def report(result):
     return not problems
 
 
+def record(device, path, seconds):
+    """Record 48 kHz 16-bit stereo from an ALSA device (such as hw:2) into a new WAV file. Ctrl-C stops early and
+    keeps what was recorded."""
+    if seconds <= 0:
+        sys.exit("--seconds must be more than 0")
+    if not path.lower().endswith(".wav"):
+        sys.exit("--record writes a WAV file: give the recording a name ending in .wav")
+    if os.path.exists(path):
+        sys.exit(f"{path} already exists, not overwriting it")
+    if not shutil.which("ffmpeg"):
+        sys.exit("--record needs ffmpeg")
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-n", "-f", "alsa", "-channels", "2", "-sample_rate", str(RATE),
+           "-i", device, "-t", f"{seconds:g}", "-c:a", "pcm_s16le", path]
+    print(f"Recording {seconds:g} s from {device} into {path}. Start the tones on the source now; Ctrl-C stops early")
+    proc = subprocess.Popen(cmd)
+    try:
+        code = proc.wait()
+    except KeyboardInterrupt:
+        proc.wait()  # ffmpeg got the Ctrl-C too, and finishes the file
+        code = 0
+    if code or not os.path.isfile(path):
+        sys.exit(f"ffmpeg could not record from {device}. ./ms2131.py doctor shows the card's hw:N")
+
+
 def check(path):
     try:
         result = analyse(load(path))
@@ -277,11 +304,16 @@ def main():
     p = sub.add_parser("make")
     p.add_argument("output")
     p.add_argument("--seconds", type=float, default=300)
-    sub.add_parser("check").add_argument("input")
+    p = sub.add_parser("check")
+    p.add_argument("input")
+    p.add_argument("--record", metavar="DEVICE", help="ALSA device to record into input first, such as hw:2")
+    p.add_argument("--seconds", type=float, default=310, help="how long to record (default 310)")
     args = ap.parse_args()
     if args.cmd == "make":
         make(args.output, args.seconds)
     else:
+        if args.record:
+            record(args.record, args.input, args.seconds)
         sys.exit(check(args.input))
 
 

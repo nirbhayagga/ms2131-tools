@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import audiocheck  # noqa: E402
@@ -101,6 +102,76 @@ class CheckTest(unittest.TestCase):
         result = audiocheck.analyse(x)
         self.assertAlmostEqual(result["tone"][0], 2, delta=0.02)
         self.assertEqual(audiocheck.verdict(result)[0], [])
+
+
+class RecordTest(unittest.TestCase):
+    """--record with ffmpeg mocked: records nothing and plays nothing."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = os.path.join(tmp.name, "rec.wav")
+        which = unittest.mock.patch.object(audiocheck.shutil, "which", return_value="/usr/bin/ffmpeg")
+        which.start()
+        self.addCleanup(which.stop)
+
+    def ffmpeg(self, write=True, code=0, interrupt=False):
+        """A fake ffmpeg that writes 3 s of tones to the output, as the card would deliver them."""
+        test = self
+
+        class Proc:
+            def __init__(self, cmd):
+                test.cmd = cmd
+                self.calls = 0
+                if write:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        audiocheck.write_wav(cmd[-1], 3)
+
+            def wait(self):
+                self.calls += 1
+                if interrupt and self.calls == 1:
+                    raise KeyboardInterrupt
+                return code
+        return unittest.mock.patch.object(audiocheck.subprocess, "Popen", Proc)
+
+    def record(self, **kw):
+        with self.ffmpeg(**kw), contextlib.redirect_stdout(io.StringIO()):
+            audiocheck.record("hw:2", self.path, 310)
+
+    def test_command(self):
+        self.record()
+        self.assertTrue(os.path.isfile(self.path))
+        cmd = " ".join(self.cmd)
+        for part in ("-f alsa", "-channels 2", "-sample_rate 48000", "-i hw:2", "-t 310", "-c:a pcm_s16le", "-n"):
+            self.assertIn(part, cmd)
+        self.assertEqual(self.cmd[-1], self.path)
+
+    def test_ctrl_c_keeps_the_recording(self):
+        self.record(interrupt=True, code=255)
+        self.assertTrue(os.path.isfile(self.path))
+
+    def test_ffmpeg_fails(self):
+        with self.assertRaises(SystemExit) as e:
+            self.record(write=False, code=1)
+        self.assertIn("could not record from hw:2", str(e.exception.code))
+
+    def test_refusals(self):
+        open(self.path, "w").close()
+        for path, words in ((self.path, "already exists"), (self.path[:-4] + ".mkv", "ending in .wav")):
+            with self.assertRaises(SystemExit) as e:
+                self.record() if path == self.path else audiocheck.record("hw:2", path, 310)
+            self.assertIn(words, str(e.exception.code))
+
+    @unittest.skipIf(np is None, "numpy is not installed")
+    def test_record_then_check(self):
+        with self.ffmpeg(), unittest.mock.patch.object(sys, "argv", ["audiocheck.py", "check", self.path, "--record",
+                                                                     "hw:2", "--seconds", "1"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
+                audiocheck.main()
+        self.assertEqual(e.exception.code, 0, out.getvalue())
+        self.assertIn("-t 1 ", " ".join(self.cmd))
+        self.assertIn("Verdict: OK", out.getvalue())
 
 
 if __name__ == "__main__":

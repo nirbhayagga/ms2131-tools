@@ -95,6 +95,9 @@ ffmpeg -f alsa -channels 2 -sample_rate 48000 -i hw:2 -t 310 recording.wav
 ./audiocheck.py check recording.wav             # OBS recordings (.mkv, .mp4) work too
 ```
 
+Or both in one step: `./audiocheck.py check recording.wav --record hw:2` records for 310 s (`--seconds` changes that,
+Ctrl-C stops early) and then checks the file.
+
 `check` skips silence before and after the tones, and their first and last 0.5 s. For each channel it shows the
 frequency, the clock error in ppm (+ means the source runs fast against the recording), the level, how much of the other
 tone leaks in, and the time of every gap (10 ms or longer) and click. It ends with OK, or FAIL and the problems.
