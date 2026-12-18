@@ -2,6 +2,7 @@
 import contextlib
 import io
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -224,6 +225,110 @@ class PickTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:
             ms2131.pick([self.MOUSE])
         self.assertEqual(e.exception.code, "No MS2131 found")
+
+
+class PortTest(unittest.TestCase):
+    """Which card gets opened, on a fake /sys and /dev with real files and real locks."""
+    PCI = "devices/pci0000:00/0000:00:14.0"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = os.path.realpath(tmp.name)
+        for name in ("SYS", "DEV"):
+            patch = mock.patch.object(ms2131, name, f"{self.root}/{name.lower()}")
+            patch.start()
+            self.addCleanup(patch.stop)
+        for patch in (mock.patch.object(ms2131.time, "sleep"), mock.patch.object(ms2131.Card, "setup_spi")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.makedirs(f"{self.root}/dev")
+        for n in (1, 2):  # port n of the USB 3 bus 4 and port n + 2 of the USB 2 bus 3 are one socket
+            ports = [f"{self.root}/sys/{self.PCI}/usb4/4-0:1.0/usb4-port{n}",
+                     f"{self.root}/sys/{self.PCI}/usb3/3-0:1.0/usb3-port{n + 2}"]
+            for port in ports:
+                os.makedirs(port)
+            os.symlink(ports[1], ports[0] + "/peer")
+            os.symlink(ports[0], ports[1] + "/peer")
+
+    def plug(self, node, bus, n, ids="0000345F:00002131"):
+        usb = f"{self.root}/sys/{self.PCI}/usb{bus}/{bus}-{n}"
+        hid = f"{usb}/{bus}-{n}:1.4/0003.{node}"
+        os.makedirs(f"{hid}/hidraw/{node}")
+        os.makedirs(f"{self.root}/sys/class/hidraw", exist_ok=True)
+        for name, text in ((f"{usb}/speed", "5000"), (f"{hid}/uevent", f"HID_ID=0003:{ids}"),
+                           (f"{self.root}/dev/{node}", "")):
+            with open(name, "w") as f:
+                f.write(text + "\n")
+        os.symlink(hid, f"{hid}/hidraw/{node}/device")
+        os.symlink(f"{self.root}/sys/{self.PCI}/usb{bus}/{bus}-0:1.0/usb{bus}-port{n}", f"{usb}/port")
+        os.symlink(f"{hid}/hidraw/{node}", f"{self.root}/sys/class/hidraw/{node}")
+
+    def unplug(self, node, bus, n):
+        os.unlink(f"{self.root}/sys/class/hidraw/{node}")
+        os.unlink(f"{self.root}/dev/{node}")
+        shutil.rmtree(f"{self.root}/sys/{self.PCI}/usb{bus}/{bus}-{n}")
+
+    def card(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            card = ms2131.Card()
+        self.addCleanup(self.close, card)
+        return card
+
+    def close(self, card):
+        for fd in (card.fd, card.lock):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def reconnect(self, card):
+        clock = iter(range(0, 10**6, 5))
+        with contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(ms2131.time, "monotonic", lambda: next(clock)):
+            card.reconnect()
+
+    def node(self, card):
+        return os.path.basename(os.readlink(f"/proc/self/fd/{card.fd}"))
+
+    def test_another_card_is_never_taken_for_the_lost_one(self):
+        self.plug("hidraw2", 4, 1)
+        card = self.card()
+        self.unplug("hidraw2", 4, 1)
+        self.plug("hidraw8", 4, 2)
+        with self.assertRaises(OSError) as e:
+            self.reconnect(card)
+        self.assertIn("did not come back", str(e.exception))
+
+    def test_the_lost_card_is_found_next_to_another_one(self):
+        self.plug("hidraw2", 4, 1)
+        card = self.card()
+        self.unplug("hidraw2", 4, 1)
+        self.plug("hidraw1", 4, 2)
+        self.plug("hidraw3", 4, 1)
+        self.reconnect(card)
+        self.assertEqual(self.node(card), "hidraw3")
+
+    def test_the_card_may_come_back_as_boot_rom_on_the_usb_2_twin(self):
+        self.plug("hidraw2", 4, 1)
+        card = self.card()
+        self.unplug("hidraw2", 4, 1)
+        self.plug("hidraw2", 3, 3, "0000534D:00002130")
+        self.reconnect(card)
+        self.assertEqual(self.node(card), "hidraw2")
+
+    def test_second_program_is_refused(self):
+        self.plug("hidraw2", 4, 1)
+        card = self.card()
+        with self.assertRaises(SystemExit) as e:
+            self.card()
+        self.assertIn("Another program is using the card", str(e.exception.code))
+        # Still refused while the card reconnects, when the first program has no device open
+        self.unplug("hidraw2", 4, 1)
+        self.plug("hidraw3", 4, 1)
+        with self.assertRaises(SystemExit):
+            self.card()
+        self.reconnect(card)
+        self.close(card)
+        self.card()  # free again once the first program is gone
 
 
 if __name__ == "__main__":

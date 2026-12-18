@@ -88,13 +88,47 @@ def pick(devices, allow_2130=False):
     sys.exit("No MS2131 found")
 
 
+def usb_port(path):
+    """sysfs directory of the USB port a sysfs node is plugged into. A USB 3 port has a USB 2 twin, and a card can
+    come back on the other one after an error, so both give the same answer."""
+    usb = usb_device(path)
+    if not usb or not os.path.isdir(usb + "/port"):
+        return usb
+    port = os.path.realpath(usb + "/port")
+    return min(port, os.path.realpath(port + "/peer")) if os.path.isdir(port + "/peer") else port
+
+
+def lock_port(port):
+    """Keep other programs that use this class off the card until this one ends, also while the card reconnects.
+    Two at once mix up each other's commands and answers. Return the lock's file descriptor."""
+    if not port:
+        return None
+    fd = os.open(port, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        sys.exit("Another program is using the card (ms2131.py, or patch_1440p.py log). Wait until it is done.")
+    return fd
+
+
 class Card:
     def __init__(self, allow_2130=False):
         self.allow_2130 = allow_2130
+        self.port = None  # set by the first open
         self.open()
 
     def open(self):
-        name, path = pick(hidraw_devices(), self.allow_2130)
+        """Open the card. After the first time, only a card on the same USB port is accepted: during a write,
+        another one must never get this one's flash."""
+        devices = hidraw_devices()
+        if self.port:
+            devices = [d for d in devices if usb_port(d[0]) == self.port]
+        name, path = pick(devices, self.allow_2130)
+        if not self.port:
+            port = usb_port(path)
+            self.lock = lock_port(port)
+            self.port = port
         node = f"{DEV}/{os.path.basename(path)}"
         try:
             self.fd = os.open(node, os.O_RDWR)
