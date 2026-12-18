@@ -9,6 +9,7 @@ import patch_1440p as p  # noqa: E402
 
 ORG = p.CODE_LEN
 CODE, LABELS = p.routine(ORG)
+EXTRA, XLABELS = p.extras(p.EXTRA_ORG)
 MODE = {p.IN_SIZE: (0x0A, 0, 0x05, 0xA0), p.OUT_SIZE: (0x0A, 0, 0x05, 0xA0), 0xF007: (3,), 0xD121: (3, 1, 0x4A, 0xF4),
         0xF586: (0x0F,), 0xF594: (0, 0, 0x10, 0xC0, 3, 0xC0, 3), 0xF601: (0x4B,), 0xF606: (0x80, 7), 0xF660: (0x80, 7, 0x38, 4)}
 
@@ -17,6 +18,7 @@ class Cpu:
     def __init__(self, fmt=2):
         self.code = bytearray(0x10000)
         self.code[ORG:ORG + len(CODE)] = CODE
+        self.code[p.EXTRA_ORG:p.EXTRA_ORG + len(EXTRA)] = EXTRA
         self.x, self.writes, self.cleared = {0xEF80: 0, 0xEF81: 0, 0xEF82: 0x0B, 0xEF83: 0}, [], set()
         for base, vals in MODE.items():
             for i, v in enumerate(vals):
@@ -41,7 +43,8 @@ class Cpu:
 
     def movx_write(self, addr, v):
         self.x[addr] = v
-        self.writes.append((addr, v))
+        if addr != p.S_TICK:                                 # the v7 pass counter changes every pass
+            self.writes.append((addr, v))
         if addr == 0xEF8B:                                  # a 32-bit word: clears the flags with its last byte
             mask = [self.x.get(0xEF88 + i, 0) for i in range(4)]
             self.cleared.add(bytes(mask))
@@ -91,7 +94,7 @@ class Cpu:
         """Run until the routine leaves to firmware code; returns that address."""
         sp0, stack = self.sfr[0x81], []
         for _ in range(limit):
-            if not ORG <= pc < ORG + len(CODE) + extra:
+            if not ORG <= pc < ORG + len(CODE) + extra and not p.EXTRA_ORG <= pc < p.EXTRA_ORG + len(EXTRA):
                 if pc == p.DELAY:
                     self.delays += 1
                     pc = stack.pop()
@@ -367,6 +370,49 @@ def load(table, x, ram):
                 x[addr + i] = v
             else:
                 ram[addr + i] = v
+
+
+class RangeTest(unittest.TestCase):
+    """v7: the RGB quantization range sets 0xf039 bit 4, every 32 passes, in any mode."""
+
+    def run_passes(self, avi=None, csc=0x04, mode=True, passes=32):
+        cpu = Cpu() if mode else Cpu(fmt=1)
+        cpu.x[p.CSC] = csc
+        if avi is not None:                                 # header ver/len, then PB1..PB4
+            cpu.x.update({p.AVI_HB: 0x82, p.AVI_HB + 1: 0x02, p.AVI_HB + 2: 0x0D})
+            cpu.x.update({p.AVI_PB + i: v for i, v in enumerate(avi)})
+        for _ in range(passes):
+            self.assertEqual(cpu.run(), p.NEXT)
+        return cpu.x[p.CSC]
+
+    def test_range_rules(self):
+        cases = [("DVI, no AVI", None, 0x14), ("Q full", (0x00, 0x08, 0x08, 0x10), 0x14),
+                 ("Q limited", (0x00, 0x08, 0x04, 0x00), 0x04), ("Q default, CE timing (1080p60)", (0, 0x08, 0, 16), 0x04),
+                 ("Q default, PC timing", (0, 0x08, 0, 0), 0x14), ("Q default, VIC 1 (640x480)", (0, 0x08, 0, 1), 0x14),
+                 ("Q reserved, CE timing", (0, 0x08, 0x0C, 16), 0x04)]
+        for name, avi, want in cases:
+            with self.subTest(name):
+                self.assertEqual(self.run_passes(avi), want)
+                self.assertEqual(self.run_passes(avi, csc=0x14), want)       # and back
+                self.assertEqual(self.run_passes(avi, mode=False), want)     # in any mode, MJPEG too
+
+    def test_ycbcr_is_left_alone(self):
+        for pb1 in (0x20, 0x40, 0x60):                       # AVI says YCbCr 4:2:2 / 4:4:4 / 4:2:0
+            self.assertEqual(self.run_passes((pb1, 0x08, 0x08, 0)), 0x04)
+        for csc in (0x05, 0x06, 0x07, 0x25):                 # the converter is in a YCbCr mode (or other bits set)
+            self.assertEqual(self.run_passes((0, 0x08, 0x08, 0), csc=csc), csc | (0x10 if csc & 3 == 0 else 0))
+
+    def test_every_32_passes_and_only_on_change(self):
+        cpu = Cpu(fmt=1)
+        cpu.x[p.CSC] = 0x04
+        cpu.x.update({p.AVI_PB: 0, p.AVI_PB + 2: 0x08, p.AVI_HB: 0x82, p.AVI_HB + 1: 0x02})
+        cpu.x[p.S_TICK] = 0
+        changed = []
+        for n in range(64):
+            cpu.writes.clear()
+            cpu.run()
+            changed += [n for addr, _ in cpu.writes if addr == p.CSC]
+        self.assertEqual(changed, [31], "written once, at the 32nd pass, then left alone")
 
 
 class ShrinkTest(unittest.TestCase):

@@ -290,8 +290,54 @@ def emit_watchdog(a):
     a.emit(0x02, WD_CONT >> 8, WD_CONT & 0xFF)
 
 
-def routine(org):
+# v7 additions live in the room shrink() frees inside the start-up table (ROM 0x2caa-0x2e89 in this build). The routine
+# calls them once per main-loop pass.
+EXTRA_ORG = 0x2CAA
+S_TICK = G + 14               # pass counter for the steps that run every 32 passes
+AVI_HB, AVI_PB = 0xE3A0, 0xE3A4   # AVI InfoFrame header and PB1..PB4 (32-bit words), as open-ms2130 reads them
+CSC = 0xF039                  # input colour converter: bits 1:0 = 0 for RGB input, bit 4 = RGB is full range (0..255)
+
+
+def emit_range(a):
+    """RGB quantization range, every 32 passes. The factory firmware never sets 0xf039 bit 4, so full-range RGB (what
+    PCs send) came out with crushed blacks and clipped whites. Rule from CTA-861, as open-ms2130 does it: AVI Q = 1
+    limited, 2 full; Q = 0 or 3: VIC 0/1 (PC timings) full, other VICs limited; no AVI InfoFrame (DVI) full. Only
+    touches 0xf039 while it is in RGB mode. Uses a, r4, r5, r6, dptr."""
+    a.label("RANGE")
+    mov_dptr(a, S_TICK)
+    a.emit(0xE0, 0x04, 0xF0, 0x54, 0x1F, 0x70, ("rel", "REND"))   # every 32 passes
+    mov_dptr(a, AVI_HB)
+    a.emit(0xE0, 0xFE, 0xA3, 0xE0, 0x54, 0x1F, 0x70, ("rel", "AVI"))   # header bits 12:0, latched by the first byte
+    a.emit(0xEE, 0x70, ("rel", "AVI"))
+    a.emit(0x7D, 0x10, 0x80, ("rel", "RSET"))               # no AVI InfoFrame: DVI, full range
+    a.label("AVI")
+    mov_dptr(a, AVI_PB)
+    a.emit(0xE0, 0x54, 0x60, 0x70, ("rel", "REND"))         # PB1 bits 6:5, colour space: YCbCr, leave it
+    a.emit(0xA3, 0xA3, 0xE0, 0x54, 0x0C)                    # PB3 bits 3:2: Q
+    a.emit(0x7D, 0x00, 0xB4, 0x04, ("rel", "Q2"), 0x80, ("rel", "RSET"))    # 1: limited
+    a.label("Q2")
+    a.emit(0x7D, 0x10, 0xB4, 0x08, ("rel", "Q0"), 0x80, ("rel", "RSET"))    # 2: full
+    a.label("Q0")
+    a.emit(0xA3, 0xE0, 0x54, 0x7F, 0xC3, 0x94, 0x02, 0x40, ("rel", "RSET"))   # PB4: VIC 0/1 full
+    a.emit(0x7D, 0x00)                                      # CE timing: limited
+    a.label("RSET")
+    mov_dptr(a, CSC)
+    a.emit(0xE0, 0xFC, 0x54, 0x03, 0x70, ("rel", "REND"))   # the converter is in a YCbCr mode: leave it
+    a.emit(0xEC, 0x54, 0xEF, 0x2D, 0x6C, 0x60, ("rel", "REND"))   # new = old & ~10h + r5; unchanged: done
+    a.emit(0x6C, 0xF0)
+    a.label("REND")
+    a.emit(0x22)
+
+
+def extras(org):
     a = Asm(org)
+    emit_range(a)
+    return a.assemble()
+
+
+def routine(org, extra=EXTRA_ORG):
+    a = Asm(org)
+    a.emit(0x12, extra >> 8, extra & 0xFF)                  # v7 steps first, in every mode
     emit_mode(a)
     emit_genlock(a)
     emit_watchdog(a)
@@ -400,7 +446,7 @@ def build(image):
                 WD_SKIP: bytes.fromhex("907f02"), TIMING: OLD_TIMING}
     if int.from_bytes(fw[2:4], "big") != CODE_LEN or any(fw[HDR + a:HDR + a + len(v)] != v for a, v in expected.items()):
         sys.exit("This is not the firmware build the patch was made for (or it is already patched)")
-    code, labels = routine(CODE_LEN)
+    code, labels = routine(CODE_LEN, EXTRA_ORG)
     length = CODE_LEN + len(code)
     if length > MAX_LEN or any(b != 0xFF for b in fw[HDR + CODE_LEN + 4:HDR + length + 4]):
         sys.exit("No room for the routine")
@@ -409,6 +455,11 @@ def build(image):
     fw[HDR + WD_SITE:HDR + WD_SITE + 3] = b"\x02" + labels["WD"].to_bytes(2, "big")
     fw[HDR + TIMING:HDR + TIMING + 21] = NEW_TIMING
     free = shrink(fw)                                       # moves the timing record, so after it
+    extra = extras(EXTRA_ORG)[0]
+    if not free[0] <= EXTRA_ORG <= free[1] - len(extra):
+        sys.exit("No room for the v7 additions")
+    fw[HDR + EXTRA_ORG:HDR + EXTRA_ORG + len(extra)] = extra
+    free = (EXTRA_ORG + len(extra), free[1])
     print(f"Free for more code: {free[1] - free[0]} bytes at ROM {free[0]:#06x}")
     fw[2:4] = length.to_bytes(2, "big")
     header = sum(b for i, b in enumerate(fw[:HDR]) if i >= 2 and not 0x0C <= i <= 0x0F) & 0xFFFF
