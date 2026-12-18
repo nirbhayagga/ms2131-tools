@@ -58,7 +58,7 @@ def main():
     if not shutil.which("ffplay"):
         sys.exit("ffplay is not installed (it comes with ffmpeg)")
 
-    sound = None
+    video, sound = video_node(), None  # video first: without a card, no sound may be left running
     if not args.mute:
         source = audio_source()
         if source and shutil.which("pw-loopback"):
@@ -68,7 +68,7 @@ def main():
             print("No PipeWire audio input found for the card, showing the picture only")
     cmd = ["ffplay", "-hide_banner", "-loglevel", "warning", "-window_title", "Capture", "-fflags", "nobuffer",
            "-flags", "low_delay", "-framedrop", "-f", "v4l2", "-input_format", "mjpeg" if args.mjpeg else "yuyv422",
-           "-video_size", args.size, "-framerate", args.fps, *(["-fs"] if args.fullscreen else []), video_node()]
+           "-video_size", args.size, "-framerate", args.fps, *(["-fs"] if args.fullscreen else []), video]
     try:
         return subprocess.run(cmd).returncode
     except KeyboardInterrupt:

@@ -104,6 +104,15 @@ class ViewTest(unittest.TestCase):
         for flag, value in (("-input_format", "yuyv422"), ("-video_size", "2560x1440"), ("-framerate", "30")):
             self.assertEqual(cmd[cmd.index(flag) + 1], value)
 
+    def test_no_video_leaves_no_sound_running(self):
+        # The card's sound can be there without its video device; nothing may be started then
+        with mock.patch.object(cv.shutil, "which", return_value="/usr/bin/x"), \
+                mock.patch.object(cv.sys, "argv", ["capture-view"]), \
+                mock.patch.object(cv, "audio_source", return_value="card-in"), \
+                mock.patch.object(cv.subprocess, "Popen") as popen, self.assertRaises(SystemExit):
+            cv.main()
+        popen.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
