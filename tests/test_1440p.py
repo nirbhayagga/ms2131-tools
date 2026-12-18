@@ -19,6 +19,7 @@ class Cpu:
     def __init__(self, fmt=2, hdr=False):
         self.code = bytearray(0x10000)
         self.code[ORG:ORG + len(CODE)] = CODE
+        self.code[p.JOB_SITE:p.JOB_SITE + 9] = p.job_test(LABELS["HOLD"])
         self.extra = HEXTRA if hdr else EXTRA
         self.code[p.EXTRA_ORG:p.EXTRA_ORG + len(self.extra)] = self.extra
         self.stubs = {}                # firmware functions the routine calls: address -> python function
@@ -97,7 +98,8 @@ class Cpu:
         """Run until the routine leaves to firmware code; returns that address."""
         sp0, stack = self.sfr[0x81], []
         for _ in range(limit):
-            if not ORG <= pc < ORG + len(CODE) + extra and not p.EXTRA_ORG <= pc < p.EXTRA_ORG + len(self.extra):
+            if (not ORG <= pc < ORG + len(CODE) + extra and not p.EXTRA_ORG <= pc < p.EXTRA_ORG + len(self.extra)
+                    and not p.JOB_SITE <= pc < p.JOB_SITE + 9):
                 if pc in self.stubs:
                     self.stubs[pc](self)
                     pc = stack.pop()
@@ -112,6 +114,7 @@ class Cpu:
             rel = lambda b: b - 256 if b > 127 else b   # noqa: E731
             r, n = op & 7, pc + 1
             if op & 0x1F == 0x11: stack.append(pc + 2); n = (pc + 2) & 0xF800 | (op >> 5) << 8 | b1
+            elif op & 0x1F == 0x01: n = (pc + 2) & 0xF800 | (op >> 5) << 8 | b1
             elif op == 0x02: n = b1 << 8 | b2
             elif op == 0x12: stack.append(pc + 3); n = b1 << 8 | b2
             elif op == 0x22: n = stack.pop()
@@ -125,11 +128,13 @@ class Cpu:
             elif op == 0x44: self.a |= b1; n = pc + 2
             elif op == 0x64: self.a ^= b1; n = pc + 2
             elif op == 0x24: self.add(b1); n = pc + 2
+            elif op == 0x34: self.add(b1, self.c); n = pc + 2
             elif op == 0x94: self.subb(b1); n = pc + 2
             elif op == 0xE4: self.a = 0
             elif op == 0xF4: self.a = ~self.a
             elif op == 0x04: self.a += 1
             elif op == 0x14: self.a -= 1
+            elif op == 0x15: self.put(b1, self.get(b1) - 1 & 255); n = pc + 2
             elif op == 0xC3: self.c = 0
             elif op == 0xD3: self.c = 1
             elif op == 0x13: self.c, self.a = self.a & 1, self.a >> 1 | self.c << 7
@@ -189,12 +194,13 @@ class RoutineTest(unittest.TestCase):
         cpu = Cpu()
         writes = self.step(cpu)
         self.assertEqual(writes[:3], [(0xD122, 1), (0xD123, 0x45), (0xD124, 0xF3)])
-        self.assertEqual(writes[3:], [(reg + i, v) for reg, vals in p.TABLE for i, v in enumerate(vals)])
+        self.assertEqual(writes[3:6], [(0xF622, p.HT & 0xFF), (0xF623, p.HT >> 8), (p.S_GAIN, p.GAIN_BIG)])
+        self.assertEqual(writes[6:], [(reg + i, v) for reg, vals in p.TABLE for i, v in enumerate(vals)])
         self.assertEqual(cpu.delays, 100)
         self.assertTrue(all(a in range(p.G, p.G + 16) for a, _ in self.step(cpu)), "configured: only genlock state changes")
         cpu.x[0xF607] = 0x07                                  # the firmware set the stream up again
         writes = self.step(cpu)
-        self.assertEqual(writes[0], (0xF584, 0xFF), "applied again without touching the memory clock")
+        self.assertEqual(writes[0], (0xF622, p.HT & 0xFF), "applied again without touching the memory clock")
         cpu.ram[0x30] = 1                                     # now MJPEG: factory values once, then nothing
         self.assertEqual(self.step(cpu), [(reg + i, v) for reg, vals in p.RESTORE for i, v in enumerate(vals)])
         for reg in (0xF586, 0xF596, 0xF597, 0xF598, 0xF599, 0xF59A, 0xF601):
@@ -213,7 +219,7 @@ class RoutineTest(unittest.TestCase):
         self.assertEqual(cpu.run(LABELS["WD"]), p.WD_SKIP)
 
     def loop(self, period, rate, start, frames, latched=False, stall=(), stall_before=1, slip=(), no_input_from=None,
-             target=None, count=0, lost=lambda n: False):
+             target=None, count=0, lost=lambda n: False, job=0, job_start=0):
         """Closed loop with a simulated card. Time is counted in main-loop passes.
 
         period: passes per input frame. latched: a new frame length takes effect at the next frame start (otherwise at
@@ -221,21 +227,34 @@ class RoutineTest(unittest.TestCase):
         passes (6.5 ms, one HID command), starting stall_before passes before the frame ends. The passes are the clock,
         so it stops too: a reading goes wrong only if the stall falls between an input frame and an output frame start.
         count: start value of the input frame counter. lost: input frames (by number) whose flag the routine never sees.
+        job: length in passes of the factory job that runs every 4 timer ticks (20.14 ms), stops the loop and then clears
+        all packet flags; about 8 on a card. job_start: ticks already counted at the start.
         slip: output frames after which the output slips 3.7 ms (measured on the card after a HID command).
         Returns the distance from the target (in input frames) at every output frame start."""
         cpu = Cpu()
+        ticks = round(24e6 / rate)                            # input frame period, 24 MHz ticks
+        for i in range(4):
+            cpu.x[0xE160 + i] = ticks >> 8 * i & 255
         self.step(cpu)
+        ht = p.HT50 if 45.8 < rate < 52.3 else p.HT
+        self.assertEqual(cpu.x[0xF622] | cpu.x[0xF623] << 8, ht, "line length")
         if target is not None:
             cpu.x[p.S_TGT] = target
         cpu.x[0xE346], cpu.x[0xE347] = count & 255, count >> 8
-        line = p.HT / 120e6 * rate * period                   # passes per output line
+        line = ht / 120e6 * rate * period                     # passes per output line
         target = cpu.x[p.S_TGT] / 256
         t, next_in, last_in, frame_start, off, frozen = 0, period, None, period * (1 + start), [], 0
-        self.starts, late_ok, n_in = 0, False, 0
+        self.starts, late_ok, n_in, in_job = 0, False, 0, False
         vt_now = vt_next = p.VT
         cpu.x[0xF620] = 1
+        tick = 5.035e-3 * rate * period                       # passes per timer tick
+        next_tick, self.jobs = tick * (1 - job_start % 1), []
+        cpu.ram[0x2D] = int(job_start)
         while len(off) < frames:
             t += 1
+            while job and t >= next_tick:
+                next_tick += tick
+                cpu.ram[0x2D] += 1
             if t >= next_in:
                 n_in += 1
                 if (no_input_from is None or len(off) < no_input_from) and not lost(n_in):
@@ -253,14 +272,26 @@ class RoutineTest(unittest.TestCase):
                     frame_start += 0.222 * period
             if frozen:
                 frozen -= 1
+                if not frozen and in_job:                     # the job ends: flags gone, ticks counted again
+                    in_job = False
+                    for i in range(4):
+                        cpu.x[0xEF80 + i] = 0
+                    cpu.ram[0x2C] = cpu.ram[0x2D] = 0
+                continue
+            if job and self.job_due(cpu):
+                self.jobs.append((t, len(off), next_in - t))
+                frozen, in_job = job, True
                 continue
             for reg, v in self.step(cpu):
+                self.assertNotIn(reg, (0xF622, 0xF623), "the line length is set at setup only")
                 if reg == 0xF625:
                     vt = cpu.x[0xF624] | v << 8
                     since = (t - frame_start) / line
-                    self.assertLess(since, 300 if late_ok else 40, "frame length written late in the frame")
+                    # before it has locked, the factory job may fall on a frame start
+                    limit = 300 if late_ok else 100 if job and len(off) < 20 else 40
+                    self.assertLess(since, limit, "frame length written late in the frame")
                     late_ok = False
-                    self.assertTrue(1470 <= vt <= p.VT + 760, vt)
+                    self.assertTrue(1470 <= vt <= p.VT + p.GAIN_BIG * max(period, p.P0), vt)
                     if latched:
                         vt_next = vt
                     else:
@@ -270,6 +301,11 @@ class RoutineTest(unittest.TestCase):
                 frozen, stall, late_ok = 45, tuple(x for x in stall if x != len(off)), True
         self.cpu = cpu
         return [abs(x) for x in off]
+
+    def job_due(self, cpu):
+        """Runs the changed test at JOB_SITE, as the main loop does before it calls the factory job."""
+        self.assertEqual(cpu.run(p.JOB_SITE), p.JOB_SITE + 9)
+        return not cpu.c
 
     def log(self, cpu):
         n = sum(cpu.x.get(p.G + 10 + c, 0) for c in (1, 2, 3))
@@ -284,6 +320,24 @@ class RoutineTest(unittest.TestCase):
                         off = self.loop(period, rate, start, 60, latched)
                         self.assertLess(max(off[15:]), 0.035, "not locked after half a second")
 
+    def test_genlock_50_hz(self):
+        """A 50 Hz source: longer lines, same frame length. Passes per input frame start at the 60 Hz value and move by
+        one per frame, so a card with fast passes takes longer to lock."""
+        for period, rate, lock in ((140.7, 50.0, 13), (140.7, 49.96, 13), (120.0, 50.0, 13), (150.0, 49.96, 20)):
+            for start in (0.05, 0.5, 0.8):
+                for latched in (False, True):
+                    with self.subTest(period=period, rate=rate, start=start, latched=latched):
+                        off = self.loop(period, rate, start, 60, latched)
+                        self.assertLess(max(off[lock:]), 0.035, f"not locked after {lock} frames")
+
+    def test_line_length_follows_the_input_rate(self):
+        for hz, ht in ((60.0, p.HT), (59.94, p.HT), (52.4, p.HT), (52.2, p.HT50), (50.0, p.HT50), (46.0, p.HT50),
+                       (45.7, p.HT), (30.0, p.HT)):
+            with self.subTest(hz=hz):
+                off = self.loop(117.2 * 60 / hz, hz, 0.5, 3)
+                self.assertEqual(self.cpu.x[0xF622] | self.cpu.x[0xF623] << 8, ht)
+                self.assertEqual(self.cpu.x[p.S_GAIN], p.GAIN_BIG50 if ht == p.HT50 else p.GAIN_BIG)
+
     def test_one_stalled_reading_is_ignored(self):
         """A stall between an input frame and the output frame start spoils one reading: logged, no correction."""
         for latched in (False, True):
@@ -295,18 +349,19 @@ class RoutineTest(unittest.TestCase):
 
     def test_stalls_do_not_disturb(self):
         """Stalls anywhere in the frame, with the real target: no correction and no tear."""
-        for before in (1, 3, 20, 60, 115, 200):
-            with self.subTest(before=before):
-                off = self.loop(117.2, 59.94, 0.5, 70, stall=(30, 40, 50), stall_before=before)
-                self.assertLess(max(off[20:]), 0.035)
-                self.assertEqual([c for f, c in self.log(self.cpu) if f > 20 and c == 2], [])
+        for period, rate in ((117.2, 59.94), (140.7, 49.96)):
+            for before in (1, 3, 20, 60, 115, 140, 200):
+                with self.subTest(rate=rate, before=before):
+                    off = self.loop(period, rate, 0.5, 70, stall=(30, 40, 50), stall_before=before)
+                    self.assertLess(max(off[20:]), 0.035)
+                    self.assertEqual([c for f, c in self.log(self.cpu) if f > 20 and c == 2], [])
 
     def test_slip_recovers(self):
         """After a 3.7 ms slip it is back in place within 10 output frames."""
-        for rate, start in ((59.94, 0.45), (60.0, 0.7), (59.95, 0.2)):
+        for rate, start in ((59.94, 0.45), (60.0, 0.7), (59.95, 0.2), (50.0, 0.45), (49.96, 0.7)):
             for latched in (False, True):
                 with self.subTest(rate=rate, start=start, latched=latched):
-                    off = self.loop(117.2, rate, start, 70, latched, slip=(40,))
+                    off = self.loop(117.2 * 60 / round(rate), rate, start, 70, latched, slip=(40,))
                     self.assertLess(max(off[20:40]), 0.035)
                     self.assertGreater(max(off[40:43]), 0.1, "the slip did not happen")
                     self.assertLess(max(off[50:]), 0.035, "not back within 10 frames")
@@ -319,8 +374,39 @@ class RoutineTest(unittest.TestCase):
                 self.assertLess(max(off[15:]), 0.035)
                 self.assertEqual([c for f, c in self.log(self.cpu) if f > 15], [])
 
+    def test_factory_job_does_not_disturb(self):
+        """The factory job stops the loop for about 8 passes every 20.14 ms and clears the packet flags. At 50 Hz it
+        moves through the frame by one pass a frame, which made the genlock correct errors that were not there. Now it
+        waits for the quiet part of the frame, so once locked nothing is logged at all."""
+        for period, rate, job, job_start in ((126, 60.0, 8, 0), (126, 59.94, 12, 2.5), (108, 60.0, 8, 1.2),
+                                             (151.2, 49.964, 8, 0), (151.2, 50.0, 12, 2.5)):
+            with self.subTest(rate=rate, period=period, job=job):
+                off = self.loop(period, rate, 0.5, 190 if rate < 55 else 100, job=job, job_start=job_start)
+                self.assertLess(max(off[20:]), 0.035)
+                self.assertEqual([e for e in self.log(self.cpu) if e[0] > 20], [])
+                self.assertGreater(min(j[2] for j in self.jobs if j[1] > 20), job, "the job runs into an input frame")
+                ms = [(b[0] - a[0]) / period / rate * 1000 for a, b in zip(self.jobs, self.jobs[1:])]
+                self.assertLess(max(ms), 41, "the job waits too long")
+                self.assertLess(sum(ms) / len(ms), 26, "the job runs too rarely")
+
+    def test_when_the_job_is_due(self):
+        """Outside 1440p, and without input frames, exactly the factory rule: 4 ticks or more."""
+        def due(cpu, ticks, cnt):
+            cpu.x[p.S_CNT], cpu.ram[0x2C], cpu.ram[0x2D] = cnt, ticks >> 8, ticks & 255
+            return self.job_due(cpu)
+
+        ticks = (*range(10), 255, 256, 258, 300)
+        other, cpu = Cpu(), Cpu()
+        self.step(cpu)
+        self.assertEqual((other.x[0xF586], cpu.x[0xF586]), (0x0F, 0x1F))
+        for cnt in (0, 12, 50, 117, 255):
+            self.assertEqual([t for t in ticks if due(other, t, cnt)], [t for t in ticks if t >= 4], "not in 1440p mode")
+        for cnt in range(256):
+            first = 4 if p.JOB_FROM <= cnt < p.JOB_TO or cnt == 255 else 8
+            self.assertEqual([t for t in ticks if due(cpu, t, cnt)], [t for t in ticks if t >= first], cnt)
+
     def test_lost_flags(self):
-        """The factory firmware clears all the flags about twice a second, and a source may send only every second one."""
+        """Input frames whose flag never shows up: a source may send only every second one."""
         for name, lost in (("every 30th", lambda n: n % 30 == 0), ("every 7th", lambda n: n % 7 == 0),
                            ("every second", lambda n: n % 2 == 0)):
             for start in (0.1, 0.6):

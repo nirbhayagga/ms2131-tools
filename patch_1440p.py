@@ -2,7 +2,7 @@
 """Add real 2560x1440 capture at 30 fps to the MS2131 firmware build "Mar 05 2025" (code length 0xf915).
 
     patch_1440p.py <in.bin> <out.bin> [--hdr]
-    patch_1440p.py log              show the genlock log of the last 1440p capture (read it after the capture ends)
+    patch_1440p.py log              show what the genlock did in the last capture
     patch_1440p.py target <0-255>   change the target phase until the next capture starts (for calibration)
 
 The input is your own backup, or an image made from it with "ms2131.py patch". Other builds are refused.
@@ -12,7 +12,8 @@ only while the HDMI input and the USB capture are both 2560x1440 and the format 
   - raises the memory clock from 180 to 210 MHz (the test card needs about 199 MHz at 30 fps),
   - joins the two frame buffers into one, which is needed to hold 2560x1440,
   - stores and reads the picture 1:1, with the half-pixel filter in front of the memory switched off,
-  - sends one frame for every two input frames and keeps the tear line outside the picture (genlock).
+  - sends one frame for every two input frames (25 fps from a 50 Hz source) and keeps the tear line outside the
+    picture (genlock).
 In every other mode the factory settings are put back. The memory clock stays at 210 MHz until the card loses power.
 
 With --hdr, a monitor on HDMI OUT that supports HDR is offered to the source as HDR capable, and the source's HDR
@@ -33,6 +34,10 @@ CODE_LEN = 0xF915
 MAX_LEN = 0xFBA0              # largest code length seen in vendor MS2131 firmware; the serial number is at file 0xfc40
 CALL_SITE, NEXT = 0x540F, 0xE1A5     # last call of the main loop and its target
 DELAY = 0xEEE2                # waits r7 microseconds, keeps r2 and dptr
+JOB_SITE, JOB_TICKS = 0x53F3, 0x2C   # main loop: "job due?" test; IRAM: timer 0 ticks (5 ms) since the job ran, 16-bit
+JOB_TEST = bytes.fromhex("c3e52d9404e52c9400400b122e8a")   # clr c; 2c:2d - 4; jc over it; lcall the job
+JOB_FROM, JOB_TO = 32, 80     # passes after an input frame in which the job may start while 1440p runs: after the output
+                              # frame start (12..15), and early enough to end before the next input frame (100 or more)
 WD_SITE, WD_CONT, WD_SKIP = 0xA12A, 0xA12D, 0xA15A   # output watchdog: check / continue / end
 IN_SIZE, OUT_SIZE = 0x1BFB, 0x1C21   # XDATA: active size of the HDMI input and of the USB output (big-endian)
 TIMING = 0x2B49               # ROM: start value of the 2560x1440 output timing record
@@ -41,18 +46,27 @@ NEW_TIMING = bytes.fromhex("070db005c80a0005a07b301770003c000a000a0005")   # 148
 G = 0x5C00                    # genlock state and log (XDATA RAM the firmware does not use)
 HT, VT = 2636, 1518           # 120 MHz / (2636 * 1518) = 29.989 fps, between 59.94/2 and 60/2. A long pause between frames
                               # leaves room to hide the tear. An odd HT can shift the picture by one pixel; 2593 is too short.
+HT50 = 3164                   # 50 Hz sources: 24.985 fps, between 49.96/2 and 50/2. Longer lines rather than more of them,
+                              # so the output frame takes 1.2 times as long in every part, as the input frame does
+IN_PERIOD = 0xE160            # input frame period in 24 MHz ticks (32-bit); bits 23:16 are 7 from 45.8 to 52.3 Hz
 S_CNT, S_P, S_TGT = G + 3, G + 4, G + 5   # passes since the last input frame, passes per input
                               # frame, target phase of the output frame start in 1/256 of an input frame
-S_FRAME, S_FLAG, S_SETTLE = G + 6, G + 8, G + 9        # output frames (16-bit), last reading was big, frames to wait
+S_SETTLE, S_FLAG, S_FRAME = G + 6, G + 7, G + 8         # frames to wait, last reading was big, output frames (16-bit).
+                              # The routine steps through G+3..G+10 with inc dptr, so keep the order
 S_LOGI = G + 10               # low byte of the next log entry; G+11..G+13 count the log codes 1..3 (up to 255)
 LOG = G + 0x40                # 48 entries: output frame (16-bit), error (passes, signed), code
-P0, TARGET = 117, 26          # main-loop passes per input frame (tracked), and the target phase: 16..36 had no torn
+P0, TARGET = 117, 26          # main-loop passes per input frame (tracked by 1 a frame), and the target phase: 16..36 had no torn
                               # frames on the tested card (12 some, 40 all), from a laptop at 2560x1440 60 Hz
+P_WINDOW = 40                 # readings further off are not tracked (a 45-pass stall); 50 Hz is about 140, 23 off
 BIG, LATE_MAX = 5, 7          # errors from BIG passes on are big; late by up to LATE_MAX passes is fixed by a shorter frame
 GAIN_SMALL, GAIN_BIG = 3, 6   # lines per pass of error: about half the error, and the whole error (~6.5 lines per pass)
+S_GAIN = G + 16               # big gain picked at setup (G+14 is the v7 pass counter, G+15/G+17 the HDR step's)
+GAIN_BIG50 = GAIN_BIG - 1     # at 50 Hz a pass is ~5.4 lines: 6 would overshoot, and a longer frame (P - error passes) would
+                              # leave the output ~14 passes late again, forever
 SETTLE = 2                    # output frames to wait after a big correction (it may take effect one frame later); also used
                               # as log code 2, so keep it
-GL_STATE = (0xA7, 0, 0, 0, P0, TARGET, 0, 0, 0, 0, LOG & 0xFF, 0, 0, 0)    # G..G+13
+STATE_MARK = 0xA8             # G: the genlock state is set, and its layout
+GL_STATE = (STATE_MARK, 0, 0, 0, P0, TARGET, 0, 0, 0, 0, LOG & 0xFF, 0, 0, 0)    # G..G+13
 assert GAIN_BIG * LATE_MAX <= VT & 0xFF and GAIN_SMALL * (BIG - 1) <= VT & 0xFF   # shorter frames change only the low byte
 TABLE = [(0xF584, (0xFF, 0xFF, 0x1F)),                        # one frame buffer (f584-f586, f594-f596) ...
          (0xF594, (0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x05)),   # ... and 2560 pixels per line (f597-f59a)
@@ -61,19 +75,20 @@ TABLE = [(0xF584, (0xFF, 0xFF, 0x1F)),                        # one frame buffer
          (0xF600, (0x01,)),                                   # apply
          (0xF65B, (0x00, 0x10, 0x00, 0x10, 0x06, 0x00, 0x0A, 0xA0, 0x05)),   # read 1:1, stored size 2560x1440
          (0xF006, (0x03,)),                                   # output pixel clock 120 MHz
-         (0xF622, (HT & 0xFF, HT >> 8, VT & 0xFF, VT >> 8)),
+         (0xF624, (VT & 0xFF, VT >> 8)),                       # f622 (line length) is set just before, by rate
          (0xF620, (0x01,)),                                   # apply
          (G, GL_STATE)]
 # The firmware writes these whenever it sets up a stream (f586: only this patch), so a difference means "apply again"
-CHECKS = [(0xF006, 0x03), (0xF622, HT & 0xFF), (0xF586, 0x1F), (0xF607, 0x0A), (0xF661, 0x0A)]
+CHECKS = [(0xF006, 0x03), (0xF586, 0x1F), (0xF607, 0x0A), (0xF661, 0x0A)]   # not 0xf622: it depends on the rate
 RESTORE = [(0xF596, (0x10, 0xC0, 0x03, 0xC0, 0x03)), (0xF601, (0x4B,)), (0xF600, (0x01,)),
            (0xF586, (0x0F,))]                                 # factory values; f586 marks the mode, so it goes last
 
 
 class Asm:
-    """Two-pass 8051 byte assembler. Items: int, ('lbl', n), ('rel', n), ('abs', n), ('hi', n), ('lo', n), ('acall', n)."""
+    """Two-pass 8051 byte assembler. Items: int, ('lbl', n), ('rel', n), ('abs', n), ('hi', n), ('lo', n), ('acall', n),
+    ('ajmp', n)."""
 
-    SIZE = {"rel": 1, "abs": 2, "hi": 1, "lo": 1, "acall": 2}
+    SIZE = {"rel": 1, "abs": 2, "hi": 1, "lo": 1, "acall": 2, "ajmp": 2}
 
     def __init__(self, org):
         self.org, self.items = org, []
@@ -108,10 +123,10 @@ class Asm:
                     out.append(d & 0xFF)
                 elif kind == "abs":
                     out += bytes([t >> 8, t & 0xFF])
-                elif kind == "acall":
+                elif kind in ("acall", "ajmp"):
                     if (pc + 2) & 0xF800 != t & 0xF800:
-                        raise SystemExit(f"acall out of the 2 KB page to {name} at {pc:#x}")
-                    out += bytes([(t >> 3) & 0xE0 | 0x11, t & 0xFF])
+                        raise SystemExit(f"{kind} out of the 2 KB page to {name} at {pc:#x}")
+                    out += bytes([(t >> 3) & 0xE0 | (0x11 if kind == "acall" else 0x01), t & 0xFF])
                 elif kind == "hi":
                     out.append(t >> 8)
                 else:
@@ -127,12 +142,10 @@ def mov_dptr(a, v):
     a.emit(0x90, v >> 8, v & 0xFF)
 
 
-def emit_mode(a):
+def emit_mode(a, dly):
     for base in (IN_SIZE, OUT_SIZE):                        # both 2560x1440?
         mov_dptr(a, base)
-        a.emit(0xE0, 0xB4, 0x0A, ("rel", "NOMODE"))
-        a.emit(0xA3, 0xA3, 0xE0, 0xB4, 0x05, ("rel", "NOMODE"))
-        a.emit(0xA3, 0xE0, 0xB4, 0xA0, ("rel", "NOMODE"))
+        a.emit(("acall", "SZ"), 0x70, ("rel", "NOMODE"))
     a.emit(0xE5, 0x30, 0xB4, 0x02, ("rel", "NOMODE"))      # IRAM 0x30 == 2 (YUYV)
     mov_dptr(a, 0xF007)
     a.emit(0xE0, 0x54, 0x03, 0xB4, 0x03, ("rel", "DONE"))  # stream running
@@ -140,18 +153,18 @@ def emit_mode(a):
     a.label("NOMODE")                                       # other mode: factory values, once
     mov_dptr(a, 0xF586)
     a.emit(0xE0, 0xB4, 0x1F, ("rel", "DONE"))
-    a.emit(0x7E, ("hi", "RTAB"), 0x7F, ("lo", "RTAB"), 0x02, ("abs", "TL"))
+    a.emit(0x7E, ("hi", "RTAB"), 0x7F, ("lo", "RTAB"), ("ajmp", "TL"))
     a.label("DONE")
     a.emit(0x02, NEXT >> 8, NEXT & 0xFF)
     a.label("CHECKS")                                       # already configured?
     a.emit(0x7E, ("hi", "CTAB"), 0x7F, ("lo", "CTAB"))
     a.label("CL")
-    a.emit(0x12, ("abs", "NEXTB"), 0x60, ("rel", "CEND"), 0xFA)
-    a.emit(0x12, ("abs", "NEXTB"), 0xFB, 0x12, ("abs", "NEXTB"), 0xFC)
+    a.emit(("acall", "NEXTB"), 0x60, ("rel", "CEND"), 0xFA)
+    a.emit(("acall", "NEXTB"), 0xFB, ("acall", "NEXTB"), 0xFC)
     a.emit(0x8A, 0x83, 0x8B, 0x82, 0xE0, 0x6C, 0x60, ("rel", "CL"))   # register == expected value?
     a.emit(0x80, ("rel", "APPLY"))
     a.label("CEND")
-    a.emit(0x02, ("abs", "GL"))                             # configured: one genlock step
+    a.emit(("ajmp", "GL"))                                 # configured: one genlock step
     a.label("APPLY")
     mov_dptr(a, 0xD123)
     a.emit(0xE0, 0x64, 0x45, 0x60, ("rel", "PIPE"))         # memory clock already at 210 MHz
@@ -159,23 +172,33 @@ def emit_mode(a):
     a.emit(0xE0, 0xB4, 0x03, ("rel", "DONE"))               # unexpected divider: change nothing
     a.emit(0xA3, 0x74, 0x01, 0xF0)                          # 0xd122
     a.emit(0xA3, 0x74, 0x45, 0xF0)                          # N=140: 168 MHz with P=5
-    a.emit(0x12, ("abs", "DLY"))
+    a.emit(0x12, dly >> 8, dly & 0xFF)
     a.emit(0xA3, 0xE0, 0x54, 0xF8, 0x44, 0x03, 0xF0)        # 0xd124, P=4: 210 MHz
-    a.emit(0x12, ("abs", "DLY"))
+    a.emit(0x12, dly >> 8, dly & 0xFF)
     a.label("PIPE")
+    mov_dptr(a, IN_PERIOD)
+    a.emit(0xE0, 0xA3, 0xA3, 0xE0, 0x64, 0x07, 0x24, 0xFF)  # bits 23:16 of the input frame period (reading the first
+                                                            # byte of the word latches the rest); C = not 50 Hz
+    mov_dptr(a, 0xF622)                                     # line length, applied with the table. Set only here, not at
+    a.emit(0x74, HT50 & 0xFF, 0x50, 0x02, 0x74, HT & 0xFF, 0xF0, 0xA3)   # every frame start, so the running genlock
+    a.emit(0x74, HT50 >> 8, 0x50, 0x02, 0x74, HT >> 8, 0xF0)             # touches no more registers than before
+    a.emit(0xE4, 0x34, GAIN_BIG50)                          # big gain: GAIN_BIG50 + C
+    mov_dptr(a, S_GAIN)
+    a.emit(0xF0)
     a.emit(0x7E, ("hi", "TAB"), 0x7F, ("lo", "TAB"))
     a.label("TL")                                           # runs: address, count, values; address 00xx ends
-    a.emit(0x12, ("abs", "NEXTB"), 0x60, ("rel", "DONE"), 0xFA)
-    a.emit(0x12, ("abs", "NEXTB"), 0xFB, 0x12, ("abs", "NEXTB"), 0xFD)
+    a.emit(("acall", "NEXTB"), 0x60, ("rel", "DONE"), 0xFA)
+    a.emit(("acall", "NEXTB"), 0xFB, ("acall", "NEXTB"), 0xFD)
     a.label("T2")
-    a.emit(0x12, ("abs", "NEXTB"), 0x8A, 0x83, 0x8B, 0x82, 0xF0, 0x0B, 0xDD, ("rel", "T2"))
+    a.emit(("acall", "NEXTB"), 0x8A, 0x83, 0x8B, 0x82, 0xF0, 0x0B, 0xDD, ("rel", "T2"))
     a.emit(0x80, ("rel", "TL"))
     a.label("NEXTB")                                        # a = next table byte (r6:r7), flags from a
     a.emit(0x8E, 0x83, 0x8F, 0x82, 0xE4, 0x93, 0x0F, 0xBF, 0x00, 0x01, 0x0E, 0x22)
-    a.label("DLY")                                          # about 10 ms: 50 x 200 us
-    a.emit(0x7A, 50)
-    a.label("DL1")
-    a.emit(0x7F, 200, 0x12, DELAY >> 8, DELAY & 0xFF, 0xDA, ("rel", "DL1"))
+    a.label("SZ")                                           # size at dptr (big-endian) 2560x1440: a = 0
+    a.emit(0xE0, 0x64, 0x0A, 0x70, ("rel", "SZR"))
+    a.emit(0xA3, 0xA3, 0xE0, 0x64, 0x05, 0x70, ("rel", "SZR"))
+    a.emit(0xA3, 0xE0, 0x64, 0xA0)
+    a.label("SZR")
     a.emit(0x22)
     for name, table in (("TAB", TABLE), ("RTAB", RESTORE)):
         a.label(name)
@@ -207,13 +230,12 @@ def emit_genlock(a):
     a.emit(0xE4, 0xF0, 0xA3, 0xF0, 0xA3, 0x74, 0x04, 0xF0, 0xA3, 0xE4, 0xF0)   # written with its last byte)
     mov_dptr(a, S_CNT)
     a.emit(0xE4, 0xF0)                                      # CNT = 0
-    mov_dptr(a, S_P)
-    a.emit(0xE0, 0xFD)                                      # r5 = P
+    a.emit(0xA3, 0xE0, 0xFD)                                     # r5 = P
     a.emit(0xEF, 0xC3, 0x9D, 0x60, ("rel", "IN0"))          # CNT - P; equal: P stays
-    a.emit(0x40, ("rel", "PDEC"))                           # track P by +-1, but not if it is more than 32 off (a stall)
-    a.emit(0x24, 0x100 - 33, 0x40, ("rel", "IN0"), 0x0D, 0x80, ("rel", "PST"))
+    a.emit(0x40, ("rel", "PDEC"))                           # track P by +-1, but not if it is more than P_WINDOW off
+    a.emit(0x24, 0x100 - (P_WINDOW + 1), 0x40, ("rel", "IN0"), 0x0D, 0x80, ("rel", "PST"))
     a.label("PDEC")
-    a.emit(0x24, 32, 0x50, ("rel", "IN0"), 0x1D)
+    a.emit(0x24, P_WINDOW, 0x50, ("rel", "IN0"), 0x1D)
     a.label("PST")
     a.emit(0xED, 0xF0)
     a.label("IN0")
@@ -221,7 +243,7 @@ def emit_genlock(a):
     a.label("NOIN")
     mov_dptr(a, 0xF620)
     a.emit(0xE0, 0x30, 0xE0, ("rel", "OUT"))                # flag cleared: an output frame has started
-    a.emit(0x02, NEXT >> 8, NEXT & 0xFF)
+    a.emit(("ajmp", "DONE"))
     a.label("OUT")
     mov_dptr(a, S_FRAME)
     a.emit(0xE0, 0x04, 0xF0, 0x70, ("rel", "FC1"), 0xA3, 0xE0, 0x04, 0xF0)
@@ -229,61 +251,76 @@ def emit_genlock(a):
     mov_dptr(a, S_P)
     a.emit(0xE0, 0xFD)                                      # r5 = P
     a.emit(0xEF, 0xB4, 0xFF, ("rel", "PV"))                 # no input frame for 255 passes: log, nominal length
-    a.emit(0x74, 3, 0x12, ("abs", "LOG"), 0x80, ("rel", "NOMR"))
+    a.emit(0x74, 3, ("acall", "LOG"), 0x80, ("rel", "NOMR"))
     a.label("PV")
     a.emit(0xC3)
     a.label("MODL")
     a.emit(0x9D, 0x50, ("rel", "MODL"), 0x2D, 0xFF)         # r7 = d = CNT mod P
-    mov_dptr(a, S_TGT)
-    a.emit(0xE0, 0x8D, 0xF0, 0xA4)                          # b = t = target * P / 256
+    a.emit(0xA3, 0xE0, 0x8D, 0xF0, 0xA4)                    # S_TGT: b = t = target * P / 256
     a.emit(0xEF, 0xC3, 0x95, 0xF0, 0x50, 0x01, 0x2D, 0xFC)  # r4 = (d - t) mod P
     a.emit(0xED, 0xC3, 0x13, 0xC3, 0x9C, 0x50, ("rel", "WOK"))   # late by more than P/2:
     a.emit(0xEC, 0xC3, 0x9D, 0xFC)                          #   early by P - error instead
     a.label("WOK")                                          # r4 = error in passes, positive = output late
-    mov_dptr(a, S_SETTLE)
-    a.emit(0xE0, 0x60, ("rel", "NS"), 0x14, 0xF0, 0x80, ("rel", "NOMR"))   # waiting after a big correction
+    a.emit(0xA3, 0xE0, 0x60, ("rel", "NS"), 0x14, 0xF0, 0x80, ("rel", "NOMR"))   # S_SETTLE: waiting after a big correction
     a.label("NS")
-    a.emit(0xEC, 0x30, 0xE7, 0x02, 0xF4, 0x04, 0xFA)        # r2 = |error|
-    mov_dptr(a, S_FLAG)
+    a.emit(0xEC, 0x30, 0xE7, 0x02, 0xF4, 0x04, 0xFA, 0xA3)  # r2 = |error|; S_FLAG
     a.emit(0x24, 0x100 - BIG, 0x40, ("rel", "BIGE"))
     a.emit(0xE4, 0xF0, 0x75, 0xF0, GAIN_SMALL, 0x80, ("rel", "CORR"))   # small: about half the error
     a.label("BIGE")
     a.emit(0xE0, 0x70, ("rel", "ACT"))                      # big, but the last reading was not:
-    a.emit(0x04, 0xF0, 0x74, 1, 0x12, ("abs", "LOG"))       #   only note it (a stalled pass gives one bad reading)
+    a.emit(0x04, 0xF0, 0x74, 1, ("acall", "LOG"))       #   only note it (a stalled pass gives one bad reading)
     a.label("NOMR")
     a.emit(0x80, ("rel", "NOM"))
     a.label("ACT")                                          # big twice: fix it in one step, then wait
-    a.emit(0xE4, 0xF0, 0xA3, 0x74, SETTLE, 0xF0, 0x12, ("abs", "LOG"))   # a = SETTLE = 2 is also the log code
+    a.emit(0xE4, 0xF0, 0x15, 0x82, 0x74, SETTLE, 0xF0, ("acall", "LOG"))   # S_SETTLE: a = SETTLE = 2 is also the log code
     a.emit(0xEC, 0x20, 0xE7, ("rel", "BJ"))                 # early: a longer frame
     a.emit(0x24, 0x100 - (LATE_MAX + 1), 0x50, ("rel", "BJ"))   # late by more than a shorter frame can take:
     a.emit(0xED, 0xC3, 0x9C, 0xFA, 0x7C, 0xFF)              #   a longer frame, early by P - error
     a.label("BJ")
-    a.emit(0x75, 0xF0, GAIN_BIG)
+    mov_dptr(a, S_GAIN)
+    a.emit(0xE0, 0xF5, 0xF0)                                # b = big gain, picked at setup
     a.label("CORR")
     a.emit(0xEA, 0xA4, 0xFA, 0xAB, 0xF0)                    # r3:r2 = |error| * gain, in lines
     a.emit(0xEC, 0x20, 0xE7, ("rel", "LONG"))
     a.emit(0x74, VT & 0xFF, 0xC3, 0x9A, 0xFA, 0x7B, VT >> 8, 0x80, ("rel", "WR"))   # late: VT - lines
-    a.label("LONG")
-    a.emit(0x74, VT & 0xFF, 0x2A, 0xFA, 0x74, VT >> 8, 0x3B, 0xFB, 0x80, ("rel", "WR"))   # early: VT + lines
     a.label("NOM")
-    a.emit(0x7A, VT & 0xFF, 0x7B, VT >> 8)
+    a.emit(0xE4, 0xFA, 0xFB)                                # nominal: VT + 0
+    a.label("LONG")
+    a.emit(0x74, VT & 0xFF, 0x2A, 0xFA, 0x74, VT >> 8, 0x3B, 0xFB)   # early: VT + lines
     a.label("WR")
     mov_dptr(a, 0xF624)
     a.emit(0xEA, 0xF0, 0xA3, 0xEB, 0xF0)                    # lines per frame
     mov_dptr(a, 0xF620)
     a.emit(0x74, 0x01, 0xF0)                                # apply, and set the flag for the next frame start
-    a.emit(0x02, NEXT >> 8, NEXT & 0xFF)
-    a.label("LOG")                                          # a = code: 1 big once, 2 big twice (corrected), 3 no input
-    a.emit(0xFE, 0x24, (S_LOGI & 0xFF), 0xF5, 0x82, 0x75, 0x83, G >> 8)
+    a.emit(("ajmp", "DONE"))
+    a.label("LOG")                                          # a = code: 1 big once, 2 big twice (corrected), 3 no input;
+    a.emit(0xFE, 0x24, (S_LOGI & 0xFF), 0xF5, 0x82)         # dptr points into G..G+0xff at every call
     a.emit(0xE0, 0x04, 0x60, 0x01, 0xF0)                    # count it at G+10+code, at most 255
     mov_dptr(a, S_FRAME)
     a.emit(0xE0, 0xF8, 0xA3, 0xE0, 0xF9)                    # r1:r0 = output frame
-    mov_dptr(a, S_LOGI)
-    a.emit(0xE0, 0xF5, 0x82)                                # dptr = next entry
+    a.emit(0xA3, 0xE0, 0xF5, 0x82)                               # dptr = next entry
     a.emit(0xE8, 0xF0, 0xA3, 0xE9, 0xF0, 0xA3, 0xEC, 0xF0, 0xA3, 0xEE, 0xF0, 0xA3)
     a.emit(0xE5, 0x82, 0x70, 0x02, 0x74, LOG & 0xFF)        # after the last entry: back to the first
     mov_dptr(a, S_LOGI)
     a.emit(0xF0, 0x22)
+
+
+def emit_hold(a):
+    """When may the factory job run? It is due every 4 ticks of timer 0 (20.14 ms), stops the main loop for about 8
+    passes and clears all packet flags, the AVI one too. If that happens around an input frame or an output frame
+    start, the genlock misses the input frame or measures a wrong phase. At 50 Hz the job moves by only a pass a
+    frame, so it did that for several frames in a row, every 3 seconds. While the single frame buffer is active, the
+    job therefore waits until JOB_FROM..JOB_TO passes after an input frame, but never longer than 8 ticks in all.
+    Called in place of the factory's comparison, with r7 = 4; leaves C for its high byte: set = not yet."""
+    a.label("HOLD")
+    mov_dptr(a, 0xF586)
+    a.emit(0xE0, 0xB4, 0x1F, ("rel", "HDUE"))
+    mov_dptr(a, S_CNT)
+    a.emit(0xE0, 0x04, 0x60, ("rel", "HDUE"))               # no input frames: as the factory code
+    a.emit(0x24, 0xFF - JOB_FROM, 0x24, 0x100 - (JOB_TO - JOB_FROM), 0x50, ("rel", "HDUE"))
+    a.emit(0x7F, 8)
+    a.label("HDUE")
+    a.emit(0xC3, 0xE5, JOB_TICKS + 1, 0x9F, 0x22)
 
 
 def emit_watchdog(a):
@@ -341,9 +378,10 @@ def emit_range(a, other="REND"):
 EDID_BUF = 0x1AF6             # the monitor's EDID as read over DDC; the factory code rebuilds it here for the source
 CTA = EDID_BUF + 128          # its CTA-861 extension block
 EDID_CALL, EDID_BUILD = 0x701A, 0x1D84    # in the HDMI OUT hot-plug handler: lcall to the build
-H_LAST, H_NOW, H_SUM = G + 15, G + 16, G + 17   # ticks of the last DRM InfoFrame and of now; checksum of the one sent
+H_LAST, H_SUM = G + 15, G + 17             # tick of the last DRM InfoFrame; checksum of the one sent
 H_ELEN, H_EBLK = G + 0x18, G + 0x19       # the monitor's HDR static metadata block: length, bytes (up to 8)
-TICK = 0x27                   # IRAM: low byte of a counter timer 0 raises every 5 ms (24 MHz * 5000 us / 1024 = 117)
+TICK = 0x27                   # IRAM: low byte of a counter timer 0 raises every 5 ms (24 MHz * 5000 us / 1024 = 117;
+                              # 199 per second measured on a card)
 DRM_TIMEOUT = 40              # ticks (200 ms) without a DRM InfoFrame: the source stopped sending HDR
 DRM_HB, DRM_PB = 0xE4C0, 0xE4C4           # received DRM InfoFrame: version, length; PB0 (checksum), PB1..PB26
 PKT_STS, PKT_CLR = 0xEF80, 0xEF88         # packet flags (bit 30 = DRM InfoFrame), write 1 to clear
@@ -357,8 +395,6 @@ def emit_drm(a):
     changes, or when the factory code wrote another InfoFrame since (it sets the output up again after a mode change,
     which loses ours). Uses a, r4-r7, dptr."""
     a.label("DRM")
-    mov_dptr(a, H_NOW)
-    a.emit(0xE5, TICK, 0xF0)                                # kept for a check over HID
     mov_dptr(a, PKT_STS)
     a.emit(0xE0)                                            # the first byte latches the word
     mov_dptr(a, PKT_STS + 3)
@@ -463,9 +499,19 @@ def emit_edid(a):
     a.emit(0x24, H_EBLK & 0xFF, 0xF5, 0x82, 0x75, 0x83, H_EBLK >> 8, 0x22)
 
 
+def emit_dly(a):
+    """About 10 ms: 50 x 200 us. Uses r2, r7. Called by the routine's mode setup (moved here for room)."""
+    a.label("DLY")
+    a.emit(0x7A, 50)
+    a.label("DL1")
+    a.emit(0x7F, 200, 0x12, DELAY >> 8, DELAY & 0xFF, 0xDA, ("rel", "DL1"))
+    a.emit(0x22)
+
+
 def extras(org, hdr=False):
     a = Asm(org)
     emit_range(a, "OTHER" if hdr else "REND")
+    emit_dly(a)
     if hdr:
         a.label("OTHER")
         a.emit(0xB4, 0x10, ("rel", "DEND"))                 # 16 passes after the range step
@@ -474,11 +520,17 @@ def extras(org, hdr=False):
     return a.assemble()
 
 
+def job_test(hold):
+    """The 9 bytes at JOB_SITE: mov r7,#4; lcall HOLD; then the high byte as before."""
+    return bytes([0x7F, 4, 0x12, hold >> 8, hold & 0xFF, 0xE5, JOB_TICKS, 0x94, 0])
+
+
 def routine(org, extra=EXTRA_ORG):
     a = Asm(org)
     a.emit(0x12, extra >> 8, extra & 0xFF)                  # v7 steps first, in every mode
-    emit_mode(a)
+    emit_mode(a, extras(extra)[1]["DLY"])
     emit_genlock(a)
+    emit_hold(a)
     emit_watchdog(a)
     return a.assemble()
 
@@ -582,7 +634,7 @@ def build(image, hdr=False):
         sys.exit(f"Input image is not valid: {text}")
     fw = bytearray(image)
     expected = {CALL_SITE: bytes([0x12, NEXT >> 8, NEXT & 0xFF, 0x80]), WD_SITE: bytes.fromhex("90f620e030e0"),
-                WD_SKIP: bytes.fromhex("907f02"), TIMING: OLD_TIMING}
+                WD_SKIP: bytes.fromhex("907f02"), TIMING: OLD_TIMING, JOB_SITE: JOB_TEST}
     if hdr:
         expected[EDID_CALL] = bytes([0x12, EDID_BUILD >> 8, EDID_BUILD & 0xFF])
     if int.from_bytes(fw[2:4], "big") != CODE_LEN or any(fw[HDR + a:HDR + a + len(v)] != v for a, v in expected.items()):
@@ -594,6 +646,7 @@ def build(image, hdr=False):
     fw[HDR + CODE_LEN:HDR + length] = code
     fw[HDR + CALL_SITE + 1:HDR + CALL_SITE + 3] = CODE_LEN.to_bytes(2, "big")
     fw[HDR + WD_SITE:HDR + WD_SITE + 3] = b"\x02" + labels["WD"].to_bytes(2, "big")
+    fw[HDR + JOB_SITE:HDR + JOB_SITE + 9] = job_test(labels["HOLD"])
     fw[HDR + TIMING:HDR + TIMING + 21] = NEW_TIMING
     free = shrink(fw)                                       # moves the timing record, so after it
     extra, xlabels = extras(EXTRA_ORG, hdr)
@@ -633,10 +686,13 @@ def card_regs():
 def show_log():
     rd, _ = card_regs()
     st = [rd(G + i) for i in range(16)]
-    if st[0] != 0xA7:
+    if st[0] not in (STATE_MARK, 0xA7):                     # a7: up to v6, the frame count was at G+6
         sys.exit("No genlock state: real 1440p has not run since the card was plugged in")
     counts = st[11:14]
-    print(f"Output frames: {st[6] | st[7] << 8}. Passes per input frame: {st[4]}. Target: {st[5]}/256.")
+    at = 8 if st[0] == STATE_MARK else 6
+    fps = 120e6 / ((HT50 if st[0] == STATE_MARK and rd(S_GAIN) == GAIN_BIG50 else HT) * VT)   # 24.985 or 29.989
+    lines_per_pass = VT / (2 * st[4]) if st[4] else None
+    print(f"Output frames: {st[at] | st[at + 1] << 8}. Passes per input frame: {st[4]}. Target: {st[5]}/256. {fps:.0f} fps.")
     print(", ".join(f"{CODES[c]}: {n if n < 255 else '255 or more'}" for c, n in zip((1, 2, 3), counts)))
     n = min(sum(counts), 48)
     first = (st[10] - (LOG & 0xFF)) // 4 if sum(counts) > 48 else 0
@@ -644,20 +700,22 @@ def show_log():
         e = LOG + 4 * ((first + k) % 48)
         frame, err, code = rd(e) | rd(e + 1) << 8, rd(e + 2), rd(e + 3)
         err = err - 256 if err > 127 else err
-        late = f"{err:+4} passes ({'late' if err > 0 else 'early'} ~{abs(err) * 6.5:.0f} lines)" if code != 3 else ""
-        print(f"  frame {frame:6} ({frame / 29.99:7.1f} s)  {CODES.get(code, code):24} {late}")
+        late = f"{err:+4} passes" if code != 3 else ""
+        if late and lines_per_pass is not None:
+            late += f" ({'late' if err > 0 else 'early'} ~{abs(err) * lines_per_pass:.0f} lines)"
+        print(f"  frame {frame:6} ({frame / fps:7.1f} s)  {CODES.get(code, code):24} {late}")
 
 
 def set_target(value):
     rd, wr = card_regs()
-    if rd(G) != 0xA7 or rd(0xF586) != 0x1F:
+    if rd(G) not in (STATE_MARK, 0xA7) or rd(0xF586) != 0x1F:
         sys.exit("Start a 1440p capture first")
     wr(S_TGT, value)
     print(f"Target {rd(S_TGT)}/256 until the next capture starts")
 
 
 def main():
-    if sys.argv[1:2] == ["log"] and len(sys.argv) == 2:
+    if sys.argv[1:] == ["log"]:
         return show_log()
     if sys.argv[1:2] == ["target"] and len(sys.argv) == 3 and sys.argv[2].isdigit() and int(sys.argv[2]) < 256:
         return set_target(int(sys.argv[2]))
