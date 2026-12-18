@@ -114,7 +114,7 @@ that for uncompressed (YUYV) video:
 ```
 
 It only accepts firmware build `Mar 05 2025` (`./ms2131.py info original.bin` shows yours). Set the source to
-2560x1440 at 60 Hz and turn variable refresh rate off. All other modes, and MJPEG, use the factory settings.
+2560x1440 at 60 Hz and turn variable refresh rate off. A 50 Hz source is captured at 25 fps. All other modes, and MJPEG, use the factory settings.
 
 Results on one card:
 
@@ -128,6 +128,10 @@ Results on one card:
   sets with every frame. Checked with the Xbox in a 5-minute capture of a game across that point: 8,990 frames, no gap over
   40 ms, one genlock correction at the start and none after it. If you flashed an older version, build and flash it again;
   until then, replugging the card gives you another 18 minutes.
+- Moving test pattern from a laptop at 50 Hz, captured at 25 fps: no torn frame in 500, and no genlock correction in 50
+  seconds once it had locked.
+- Short tests at 60 Hz with the same laptop as source and recorder still show a small slip about once a minute, which
+  tears one or two frames. The cause is not known yet.
 - Reading or writing the card with `ms2131.py` during a 1440p capture makes it tear briefly while it locks again.
 
 After a capture, `./patch_1440p.py log` shows what the genlock did; please add it to a bug report.
@@ -181,7 +185,8 @@ python3 tests/test_patch.py
 python3 tests/test_doctor.py           # fake /sys and /proc
 python3 tests/test_capture_view.py     # fake /sys, ffplay and pw-dump mocked
 python3 tests/test_audiocheck.py       # generated tones; skipped without numpy
-python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator, about a minute and a half
+python3 tests/test_log.py              # the genlock log, with made-up register values
+python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator, about four minutes
 ```
 
 ## Roadmap
@@ -193,8 +198,10 @@ Next version of the 1440p firmware (v7), for cards that stay on the factory firm
 2. Sound: fewer clicks in the USB sound, by tuning the card's 48 kHz clock to the computer's.
 3. Sound: less hiss on the 3.5 mm output, by lowering the output gain instead of the level before it.
 4. Correct colours for full-range (PC) RGB: done, tested on a card with full- and limited-range input.
-5. HDR monitors on HDMI OUT (`--hdr`): done, tested on a card. The 480 freed bytes are now used up (8 left), so further
-   items need room found elsewhere first.
+5. HDR monitors on HDMI OUT (`--hdr`): done, tested on a card.
+6. 1440p from 50 Hz sources, at 25 fps: done, tested on a card.
+
+The freed bytes are now used up (5 left with `--hdr`), so further items need room found elsewhere first.
 
 Later, if there is room:
 

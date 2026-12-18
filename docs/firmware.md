@@ -68,7 +68,8 @@ what belongs to this build and what was found on top of it.
 | Last call of the main loop, now calls the new routine | `0x540f` (target `0xe1a5`) |
 | Output watchdog, skipped while the single buffer is active | `0xa12a` |
 | 2560x1440 output timing record | `0x2b49` (RAM copy at XDATA `0x2126`) |
-| New routine | `0xf915`, 633 bytes |
+| "Is the 20 ms job due?" in the main loop, now asks the new routine | `0x53f3` (the job: `0x2e8a`) |
+| New routine | `0xf915`, 650 bytes |
 | v7 steps, called first by the routine | `0x2caa`, in the room the shortened table leaves |
 | Table of start values for the RAM, shortened by the patch | `0x291a`-`0x2e89`; free from `0x2caa` (480 bytes) |
 | Start-up code; its last jump now goes to a loop that clears RAM | `0xa781` |
@@ -77,7 +78,8 @@ what belongs to this build and what was found on top of it.
 |---|---|
 | `0x1bfb`, `0x1c21` | size of the HDMI input and of the USB output: width, height, big-endian |
 | `0x5c00`-`0x5c0e`, `0x5c40`-`0x5cff` | genlock state and log (unused by the factory firmware); `0x5c0e` counts passes for the v7 steps |
-| `0x5c0f`-`0x5c11`, `0x5c18`-`0x5c20` | `--hdr`: tick of the last DRM InfoFrame, tick now, checksum of the one sent; the monitor's HDR block (length, then up to 8 bytes) |
+| `0x5c10` | lines per pass for a big correction: 6, or 5 for a 50 Hz source |
+| `0x5c0f`, `0x5c11`, `0x5c18`-`0x5c20` | `--hdr`: tick of the last DRM InfoFrame, checksum of the one sent; the monitor's HDR block (length, then up to 8 bytes) |
 | `0x1af6`-`0x1bf5` | the monitor's EDID as read over DDC; the factory code rebuilds it here, in place, for the source (call at `0x701a` to `0x1d84`) |
 | `0x1f78` | the factory firmware's copy of `0xf039`, written to it when the input format changes |
 | `0xe3a0`, `0xe3a4` | AVI InfoFrame: header (bits 12:0 are 0 without one, for example from DVI), and PB1-PB4: colour space PB1 bits 6:5, RGB range Q PB3 bits 3:2, VIC PB4 (as open-ms2130 reads them) |
@@ -88,6 +90,7 @@ what belongs to this build and what was found on top of it.
 | `0xe4c0`, `0xe4c4`-`0xe4de` | received DRM InfoFrame: version, length; PB0 (checksum) to PB26 (found by open-ms2130) |
 | `0xfb09`-`0xfb0b`, `0xfb0d`, `0xfb0e` | HDMI OUT InfoFrames: version, type, length of the last one written (reads back); checksum and payload, one byte after the other; enable bits (6 AVI, 5 audio, 2 DRM) |
 | IRAM `0x26`-`0x27` | counter raised by timer 0 every 5 ms (24 MHz * 5000 us / 1024 = 117 counts, `0xf052`); 199 per second measured |
+| IRAM `0x2c`-`0x2d` | the same 5 ms ticks since the last run of the 20 ms job, big-endian |
 | `0xeff4` | bit 2: packet decoder on; switching it off and on clears the input frame counter, but mutes the audio for 0.35 s |
 | `0xd121`-`0xd124` | memory PLL: 180 MHz from the factory, 210 MHz with the patch |
 | `0xf601` | `4b` = columns pass a half-pixel filter, `48` = filter off |
@@ -127,8 +130,8 @@ The routine counts main-loop passes (about 117 per input frame at 60 Hz, tracked
   words at `0xe000`-`0xefff`, it has to be read from its first byte on, which latches the other three. With an Xbox the
   flag came once per input frame, within 1/256 of a frame of the step of the frame counter at `0xe346`. Versions before
   2026-12-12 used that counter, but it does not wrap: it stops at `0xffff`, after about 18 minutes at 60 Hz. The factory
-  firmware clears all the flags about twice a second and never tests this one. The routine copes with a lost flag: the
-  position is taken modulo one frame. A DVI source sends no InfoFrame, so the genlock does not work with it.
+  firmware never tests this flag, but clears all of them in its 20 ms job (below). The routine copes with a lost flag:
+  the position is taken modulo one frame. A DVI source sends no InfoFrame, so the genlock does not work with it.
 - Output frame start: `0xf620` bit 0 clears. The routine writes the length of the next frame right then, while the line
   counter is near 0, and sets the bit again. A smaller line count written after the counter has passed it makes the
   counter run on to 65536, which freezes the stream for 1.46 s. Earlier versions took the frame end from `0xf1ac`,
@@ -145,9 +148,26 @@ the normal length while that takes effect. In the emulator it locks within 8 fra
 loop speed (19 if the loop runs a quarter faster or slower) and is back within 10 frames after a 3.7 ms slip. The two-reading rule, the one-step correction and `0xf620`
 follow open-ms2130's genlock.
 
+**The factory's 20 ms job.** The main loop runs the job at `0x2e8a` (watching the HDMI input) every 4 ticks of timer 0,
+which is 20.14 ms. It stops the loop for about 8 passes, close to 1 ms, and then clears all packet flags. When it falls
+between an input frame and the output frame start, the count comes out 8 passes short; when it falls on an input frame,
+the flag is gone. At 60 Hz that spoiled one reading in 29 output frames (48 jobs = 58 input frames), which the
+two-reading rule ignored. A 50 Hz frame takes 20.01 ms, so there the job moves through the frame by only one pass per
+frame. Every 81 output frames, several readings in a row were wrong or missing, and the genlock corrected errors that
+were not there: 56 of 500 captured frames were torn. While the single buffer is active, the job therefore starts only
+32 to 80 passes after an input frame. Away from both events it disturbs nothing, and it waits less than 15 ms. On the
+card that left no torn frame in 500 at 50 Hz, and the odd reading every 29 frames at 60 Hz is gone. After 8 ticks the
+job runs in any case, and without input frames or in other modes the factory rule applies.
+
+**50 Hz sources.** When a 1440p capture starts, the routine reads the input frame period at `0xe160`. From 45.8 to
+52.3 Hz it sets 3164 clocks per line instead of 2636, which gives 24.985 fps, between half of 49.96 and half of 50 Hz.
+With longer lines instead of more lines, every part of the output frame takes 1.2 times as long, as it does in the
+input, so the target phase stays the same. A pass is about 5.4 lines then, so big corrections use 5 lines per pass.
+
 **Log.** `0x5c40`-`0x5cff` holds the last 48 events, 4 bytes each: output frame number (little-endian), error in
 passes (signed, + = late) and a code: 1 = big error seen once and ignored, 2 = big error corrected, 3 = no input frame
-for 255 passes. `0x5c0b`-`0x5c0d` count the codes (up to 255), `0x5c0a` points to the next entry and `0x5c06` counts output frames.
+for 255 passes. `0x5c0b`-`0x5c0d` count the codes (up to 255), `0x5c0a` points to the next entry and `0x5c08` counts output
+frames (`0x5c06` up to v6, which has `a7` instead of `a8` at `0x5c00`).
 `./patch_1440p.py log` prints it. Read it after a capture and before the next one, because setting up 1440p clears
 it. `./patch_1440p.py target N` changes the target during a capture, until the next setup.
 
