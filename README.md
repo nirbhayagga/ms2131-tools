@@ -178,10 +178,10 @@ python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator
 Next version of the 1440p firmware (v7), for cards that stay on the factory firmware.
 [open-ms2130](#open-firmware) already handles full-range RGB (item 4):
 
-1. Done, not yet run on a card: 480 bytes freed, by clearing RAM with a loop at start-up instead of storing the zeros.
+1. Done: 480 bytes freed, by clearing RAM with a loop at start-up instead of storing the zeros.
 2. Sound: fewer clicks in the USB sound, by tuning the card's 48 kHz clock to the computer's.
 3. Sound: less hiss on the 3.5 mm output, by lowering the output gain instead of the level before it.
-4. Lower priority: correct colours for full-range (PC) RGB. Until then, keep the source on limited range.
+4. Correct colours for full-range (PC) RGB: done, tested on a card with full- and limited-range input.
 
 Later, if there is room:
 

@@ -68,14 +68,18 @@ what belongs to this build and what was found on top of it.
 | Last call of the main loop, now calls the new routine | `0x540f` (target `0xe1a5`) |
 | Output watchdog, skipped while the single buffer is active | `0xa12a` |
 | 2560x1440 output timing record | `0x2b49` (RAM copy at XDATA `0x2126`) |
-| New routine | `0xf915`, 644 bytes |
+| New routine | `0xf915`, 633 bytes |
+| v7 steps, called first by the routine | `0x2caa`, in the room the shortened table leaves |
 | Table of start values for the RAM, shortened by the patch | `0x291a`-`0x2e89`; free from `0x2caa` (480 bytes) |
 | Start-up code; its last jump now goes to a loop that clears RAM | `0xa781` |
 
 | XDATA | Content |
 |---|---|
 | `0x1bfb`, `0x1c21` | size of the HDMI input and of the USB output: width, height, big-endian |
-| `0x5c00`-`0x5c0f`, `0x5c40`-`0x5cff` | genlock state and log (unused by the factory firmware) |
+| `0x5c00`-`0x5c0f`, `0x5c40`-`0x5cff` | genlock state and log (unused by the factory firmware); `0x5c0e` counts passes for the v7 steps |
+| `0x1f78` | the factory firmware's copy of `0xf039`, written to it when the input format changes |
+| `0xe3a0`, `0xe3a4` | AVI InfoFrame: header (bits 12:0 are 0 without one, for example from DVI), and PB1-PB4: colour space PB1 bits 6:5, RGB range Q PB3 bits 3:2, VIC PB4 (as open-ms2130 reads them) |
+| `0xf039` | input colour converter: bits 1:0 = 0 RGB, 1-3 YCbCr; bit 4 = RGB input is full range, scale it to 16-235 (found by open-ms2130; the factory firmware never sets it) |
 | `0xe160`-`0xe163` | input frame period in 24 MHz ticks, little-endian (found by open-ms2130) |
 | `0xe346`-`0xe347` | input frame counter, little-endian; stops at `0xffff` (about 18 minutes at 60 Hz) |
 | `0xef80`-`0xef83` | packet flags, a 32-bit word; bit 18 = AVI InfoFrame received. Write 1s to `0xef88`-`0xef8b` to clear |
@@ -141,3 +145,10 @@ passes (signed, + = late) and a code: 1 = big error seen once and ignored, 2 = b
 for 255 passes. `0x5c0b`-`0x5c0d` count the codes (up to 255), `0x5c0a` points to the next entry and `0x5c06` counts output frames.
 `./patch_1440p.py log` prints it. Read it after a capture and before the next one, because setting up 1440p clears
 it. `./patch_1440p.py target N` changes the target during a capture, until the next setup.
+
+**RGB range (v7).** The factory firmware ignores the AVI InfoFrame's quantization range, so full-range RGB (what PCs
+and the Xbox's "PC RGB" setting send) is converted as if it were limited: blacks crush and whites clip. Every 32 main-loop
+passes (about 4.5 ms) the v7 step works the range out as CTA-861 and open-ms2130 do (Q = 1 limited, 2 full; otherwise
+VIC 0 or 1 full, other VICs limited; no AVI InfoFrame full) and sets `0xf039` bit 4 to match, only while the converter is
+in RGB mode and only when the bit has to change. On a card, grey bars from a laptop came out at Y 16-234 with both full-range
+(1440p60, bit set) and limited-range (1080p50, bit clear) input; without the step, full range came out at 0-255.
