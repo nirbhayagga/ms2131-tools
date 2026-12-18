@@ -60,7 +60,7 @@ P0, TARGET = 117, 26          # main-loop passes per input frame (tracked by 1 a
 P_WINDOW = 40                 # readings further off are not tracked (a 45-pass stall); 50 Hz is about 140, 23 off
 BIG, LATE_MAX = 5, 7          # errors from BIG passes on are big; late by up to LATE_MAX passes is fixed by a shorter frame
 GAIN_SMALL, GAIN_BIG = 3, 6   # lines per pass of error: about half the error, and the whole error (~6.5 lines per pass)
-S_GAIN = G + 16               # big gain picked at setup (G+14 is the v7 pass counter, G+15/G+17 the HDR step's)
+S_GAIN = G + 16               # big gain picked at setup (G+14 is the v7 pass counter, G+15 the HDR step's)
 GAIN_BIG50 = GAIN_BIG - 1     # at 50 Hz a pass is ~5.4 lines: 6 would overshoot, and a longer frame (P - error passes) would
                               # leave the output ~14 passes late again, forever
 SETTLE = 2                    # output frames to wait after a big correction (it may take effect one frame later); also used
@@ -378,7 +378,7 @@ def emit_range(a, other="REND"):
 EDID_BUF = 0x1AF6             # the monitor's EDID as read over DDC; the factory code rebuilds it here for the source
 CTA = EDID_BUF + 128          # its CTA-861 extension block
 EDID_CALL, EDID_BUILD = 0x701A, 0x1D84    # in the HDMI OUT hot-plug handler: lcall to the build
-H_LAST, H_SUM = G + 15, G + 17             # tick of the last DRM InfoFrame; checksum of the one sent
+H_LAST, H_COPY = G + 15, G + 0x24          # tick of the last DRM InfoFrame; its 27 bytes (PB0..PB26)
 H_ELEN, H_EBLK = G + 0x18, G + 0x19       # the monitor's HDR static metadata block: length, bytes (up to 8)
 TICK = 0x27                   # IRAM: low byte of a counter timer 0 raises every 5 ms (24 MHz * 5000 us / 1024 = 117;
                               # 199 per second measured on a card)
@@ -391,8 +391,8 @@ TX_EN, TX_PKT, TX_DATA, TX_DVI = 0xFB0E, 0xFB09, 0xFB0D, 0xFB03   # HDMI OUT Inf
 
 def emit_drm(a):
     """HDR metadata, every 32 passes (16 after the range step): while the source sends DRM InfoFrames, send the last
-    one on HDMI OUT, and stop 200 ms after the last one. As open-ms2130 does it. It is written again when its checksum
-    changes, or when the factory code wrote another InfoFrame since (it sets the output up again after a mode change,
+    one on HDMI OUT, and stop 200 ms after the last one. As open-ms2130 does it. It is written again when any byte of
+    it changes, or when the factory code wrote another InfoFrame since (it sets the output up again after a mode change,
     which loses ours). Uses a, r4-r7, dptr."""
     a.label("DRM")
     mov_dptr(a, PKT_STS)
@@ -417,20 +417,18 @@ def emit_drm(a):
     a.emit(0xE0, 0x20, 0xE0, ("rel", "DOFF"))               # DVI output: no InfoFrames
     mov_dptr(a, DRM_HB)
     a.emit(0xE0, 0xB4, 0x01, ("rel", "DEND"), 0xA3, 0xE0, 0xB4, 26, ("rel", "DEND"))   # version 1, 26 bytes
-    mov_dptr(a, DRM_PB)
-    a.emit(0xE0, 0xFD)                                      # r5 = PB0, its checksum
+    a.emit(0x7C, 0x00, 0x7F, 0x00)
+    a.label("DCMP")                                         # compare it with the copy and update that; r4 = bytes changed
+    a.emit(0xEF, ("acall", "PBP"), 0xE0, 0xFD, 0x63, 0x82, (DRM_PB ^ H_COPY) & 0xFF, 0x75, 0x83, H_COPY >> 8)
+    a.emit(0xE0, 0x6D, 0x60, 0x03, 0x0C, 0xED, 0xF0, 0x0F, 0xBF, 27, ("rel", "DCMP"))
     mov_dptr(a, TX_EN)
     a.emit(0xE0, 0x30, 0xE2, ("rel", "DSEND"))              # not sending one yet
     mov_dptr(a, TX_PKT + 1)
     a.emit(0xE0, 0xB4, 0x87, ("rel", "DSEND"))              # another InfoFrame was written after it: the factory code
                                                             # set the output up again (about 2 s after a mode change)
-    mov_dptr(a, H_SUM)
-    a.emit(0xE0, 0x6D, 0x60, ("rel", "DEND"))               # the same one: done
+    a.emit(0xEC, 0x60, ("rel", "DEND"))                     # the same one: done
     a.label("DSEND")
-    mov_dptr(a, H_SUM)
-    a.emit(0xED, 0xF0)
-    mov_dptr(a, TX_EN)
-    a.emit(0xE0, 0x54, 0xFB, 0xF0)
+    a.emit(("acall", "DOFF"))
     mov_dptr(a, TX_PKT)
     a.emit(0x74, 0x01, 0xF0, 0xA3, 0x74, 0x87, 0xF0, 0xA3, 0x74, 26, 0xF0, 0x7C, (0x87 + 1 + 26) & 0xFF, 0x7F, 0x00)
     a.label("DCPY")
@@ -442,8 +440,6 @@ def emit_drm(a):
     a.emit(0xE0, 0x44, 0x04, 0xF0)
     a.label("DRET")
     a.emit(0x22)
-    a.label("PBP")
-    a.emit(0x24, DRM_PB & 0xFF, 0xF5, 0x82, 0x75, 0x83, DRM_PB >> 8, 0x22)
 
 
 def emit_edid(a):
@@ -493,10 +489,21 @@ def emit_edid(a):
     a.emit(0xE0, 0xB4, 0x02, ("rel", "BAD"), 0xA3, 0xA3, 0xE0, 0xFE, 0x20, 0xE7, ("rel", "BAD"), 0xC3, 0x94, 0x04, 0x22)
     a.label("BAD")
     a.emit(0xD3, 0x22)
+
+
+def emit_pointers(a):
+    """Subroutines for the two above: dptr = byte a of the received DRM InfoFrame, of the CTA-861 block or of the saved
+    HDR block. None of them crosses a 256-byte page."""
+    a.label("PBP")
+    mov_dptr(a, DRM_PB)
+    a.emit(0x80, ("rel", "ADDP"))
     a.label("CTAP")
-    a.emit(0x24, CTA & 0xFF, 0xF5, 0x82, 0x75, 0x83, CTA >> 8, 0x22)
+    mov_dptr(a, CTA)
+    a.emit(0x80, ("rel", "ADDP"))
     a.label("BLKP")
-    a.emit(0x24, H_EBLK & 0xFF, 0xF5, 0x82, 0x75, 0x83, H_EBLK >> 8, 0x22)
+    mov_dptr(a, H_EBLK)
+    a.label("ADDP")
+    a.emit(0x25, 0x82, 0xF5, 0x82, 0x22)
 
 
 def emit_dly(a):
@@ -517,6 +524,7 @@ def extras(org, hdr=False):
         a.emit(0xB4, 0x10, ("rel", "DEND"))                 # 16 passes after the range step
         emit_drm(a)
         emit_edid(a)
+        emit_pointers(a)
     return a.assemble()
 
 

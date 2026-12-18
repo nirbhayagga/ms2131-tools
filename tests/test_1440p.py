@@ -128,6 +128,8 @@ class Cpu:
             elif op == 0x44: self.a |= b1; n = pc + 2
             elif op == 0x64: self.a ^= b1; n = pc + 2
             elif op == 0x24: self.add(b1); n = pc + 2
+            elif op == 0x25: self.add(self.get(b1)); n = pc + 2
+            elif op == 0x63: self.put(b1, self.get(b1) ^ b2); n = pc + 3
             elif op == 0x34: self.add(b1, self.c); n = pc + 2
             elif op == 0x94: self.subb(b1); n = pc + 2
             elif op == 0xE4: self.a = 0
@@ -664,6 +666,32 @@ class HdrDrmTest(unittest.TestCase):
             self.assertEqual(self.tick(3), [])
         self.receive(drm_packet(maxcll=400))                 # new light levels: sent again
         self.assertEqual(self.tick(), self.sent(drm_packet(maxcll=400)))
+
+    def test_change_with_the_same_checksum(self):
+        pb = drm_packet()
+        self.receive(pb)
+        self.tick()
+        for i in range(1, 27):                               # every byte, with another one making up for it
+            pb = pb.copy()
+            pb[i], pb[i % 26 + 1] = pb[i] + 1 & 255, pb[i % 26 + 1] - 1 & 255
+            self.assertEqual(pb[0], drm_packet()[0])
+            self.receive(pb)
+            self.assertEqual(self.tick(), self.sent(pb), f"PB{i}")
+            self.receive(pb)
+            self.assertEqual(self.tick(), [], f"PB{i}: the same again")
+
+    def test_copy(self):
+        pb = drm_packet()
+        self.cpu.x.update({p.H_COPY + i: v for i, v in enumerate(pb)})   # RAM that happens to hold it at power-on
+        self.receive(pb)
+        self.assertEqual(self.tick(), self.sent(pb), "not sent yet, so it is sent")
+        self.receive(drm_packet(eotf=3))
+        self.tick()
+        self.assertEqual([self.cpu.x[p.H_COPY + i] for i in range(27)], drm_packet(eotf=3))
+        used = {a for a, _ in self.cpu.writes if p.G <= a < p.G + 256}
+        self.assertEqual(used - {p.H_LAST} - set(range(p.H_COPY, p.H_COPY + 27)), set(), "nothing else is touched")
+        self.assertGreater(p.H_COPY, p.H_EBLK + 8 - 1)
+        self.assertLessEqual(p.H_COPY + 27, p.LOG)
 
     def test_stops_200_ms_after_the_last_one(self):
         self.receive(drm_packet())

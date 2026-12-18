@@ -79,7 +79,7 @@ what belongs to this build and what was found on top of it.
 | `0x1bfb`, `0x1c21` | size of the HDMI input and of the USB output: width, height, big-endian |
 | `0x5c00`-`0x5c0e`, `0x5c40`-`0x5cff` | genlock state and log (unused by the factory firmware); `0x5c0e` counts passes for the v7 steps |
 | `0x5c10` | lines per pass for a big correction: 6, or 5 for a 50 Hz source |
-| `0x5c0f`, `0x5c11`, `0x5c18`-`0x5c20` | `--hdr`: tick of the last DRM InfoFrame, checksum of the one sent; the monitor's HDR block (length, then up to 8 bytes) |
+| `0x5c0f`, `0x5c18`-`0x5c20`, `0x5c24`-`0x5c3e` | `--hdr`: tick of the last DRM InfoFrame; the monitor's HDR block (length, then up to 8 bytes); the last DRM InfoFrame (PB0 to PB26) |
 | `0x1af6`-`0x1bf5` | the monitor's EDID as read over DDC; the factory code rebuilds it here, in place, for the source (call at `0x701a` to `0x1d84`) |
 | `0x1f78` | the factory firmware's copy of `0xf039`, written to it when the input format changes |
 | `0xe3a0`, `0xe3a4` | AVI InfoFrame: header (bits 12:0 are 0 without one, for example from DVI), and PB1-PB4: colour space PB1 bits 6:5, RGB range Q PB3 bits 3:2, VIC PB4 (as open-ms2130 reads them) |
@@ -184,7 +184,7 @@ stays in SDR. With `--hdr`, the call to the EDID build is redirected: the step k
 before the build and puts it back in front of the detailed timings after it, if the last bytes before the checksum are
 free, and fixes the checksum. Every 32 passes (16 after the range step) it looks at packet flag bit 30: while DRM
 InfoFrames arrive it sends the last good one on HDMI OUT (`0xfb0e` bit 2), and switches it off 200 ms after the last
-one. It writes the packet again when its checksum changes, and when the factory code wrote another InfoFrame since:
+one. It writes the packet again when any byte of it changes, and when the factory code wrote another InfoFrame since:
 about 2 s after every mode change the factory code sets the output up again and writes its audio InfoFrame, which loses
 ours while bit 2 stays set. Checked on a card with a laptop (KDE HDR on and off) and a DisplayHDR 400 monitor: the
 source offered HDR, the monitor switched to HDR with correct colours, and back to SDR about 0.4 s after HDR was switched
