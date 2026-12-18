@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Add real 2560x1440 capture at 30 fps to the MS2131 firmware build "Mar 05 2025" (code length 0xf915).
 
-    patch_1440p.py <in.bin> <out.bin>
+    patch_1440p.py <in.bin> <out.bin> [--hdr]
     patch_1440p.py log              show the genlock log of the last 1440p capture (read it after the capture ends)
     patch_1440p.py target <0-255>   change the target phase until the next capture starts (for calibration)
 
@@ -14,6 +14,9 @@ only while the HDMI input and the USB capture are both 2560x1440 and the format 
   - stores and reads the picture 1:1, with the half-pixel filter in front of the memory switched off,
   - sends one frame for every two input frames and keeps the tear line outside the picture (genlock).
 In every other mode the factory settings are put back. The memory clock stays at 210 MHz until the card loses power.
+
+With --hdr, a monitor on HDMI OUT that supports HDR is offered to the source as HDR capable, and the source's HDR
+metadata (DRM InfoFrame) is passed on to it. Off by default: the capture gets HDR video as it is, which looks washed out.
 
 Method and assembler from https://github.com/danilobreda/ms2131-1440p-firmware (MIT). Different here: the addresses,
 the filter, shorter lines with a longer pause between frames, that all other modes keep the factory size limit, and the
@@ -68,9 +71,9 @@ RESTORE = [(0xF596, (0x10, 0xC0, 0x03, 0xC0, 0x03)), (0xF601, (0x4B,)), (0xF600,
 
 
 class Asm:
-    """Two-pass 8051 byte assembler. Items: int, ('lbl', n), ('rel', n), ('abs', n), ('hi', n), ('lo', n)."""
+    """Two-pass 8051 byte assembler. Items: int, ('lbl', n), ('rel', n), ('abs', n), ('hi', n), ('lo', n), ('acall', n)."""
 
-    SIZE = {"rel": 1, "abs": 2, "hi": 1, "lo": 1}
+    SIZE = {"rel": 1, "abs": 2, "hi": 1, "lo": 1, "acall": 2}
 
     def __init__(self, org):
         self.org, self.items = org, []
@@ -105,6 +108,10 @@ class Asm:
                     out.append(d & 0xFF)
                 elif kind == "abs":
                     out += bytes([t >> 8, t & 0xFF])
+                elif kind == "acall":
+                    if (pc + 2) & 0xF800 != t & 0xF800:
+                        raise SystemExit(f"acall out of the 2 KB page to {name} at {pc:#x}")
+                    out += bytes([(t >> 3) & 0xE0 | 0x11, t & 0xFF])
                 elif kind == "hi":
                     out.append(t >> 8)
                 else:
@@ -298,14 +305,14 @@ AVI_HB, AVI_PB = 0xE3A0, 0xE3A4   # AVI InfoFrame header and PB1..PB4 (32-bit wo
 CSC = 0xF039                  # input colour converter: bits 1:0 = 0 for RGB input, bit 4 = RGB is full range (0..255)
 
 
-def emit_range(a):
+def emit_range(a, other="REND"):
     """RGB quantization range, every 32 passes. The factory firmware never sets 0xf039 bit 4, so full-range RGB (what
     PCs send) came out with crushed blacks and clipped whites. Rule from CTA-861, as open-ms2130 does it: AVI Q = 1
     limited, 2 full; Q = 0 or 3: VIC 0/1 (PC timings) full, other VICs limited; no AVI InfoFrame (DVI) full. Only
     touches 0xf039 while it is in RGB mode. Uses a, r4, r5, r6, dptr."""
     a.label("RANGE")
     mov_dptr(a, S_TICK)
-    a.emit(0xE0, 0x04, 0xF0, 0x54, 0x1F, 0x70, ("rel", "REND"))   # every 32 passes
+    a.emit(0xE0, 0x04, 0xF0, 0x54, 0x1F, 0x70, ("rel", other))    # every 32 passes
     mov_dptr(a, AVI_HB)
     a.emit(0xE0, 0xFE, 0xA3, 0xE0, 0x54, 0x1F, 0x70, ("rel", "AVI"))   # header bits 12:0, latched by the first byte
     a.emit(0xEE, 0x70, ("rel", "AVI"))
@@ -329,9 +336,141 @@ def emit_range(a):
     a.emit(0x22)
 
 
-def extras(org):
+# HDR (--hdr). The factory firmware leaves the monitor's HDR block out of the EDID it shows the source and never sends
+# a DRM InfoFrame on HDMI OUT.
+EDID_BUF = 0x1AF6             # the monitor's EDID as read over DDC; the factory code rebuilds it here for the source
+CTA = EDID_BUF + 128          # its CTA-861 extension block
+EDID_CALL, EDID_BUILD = 0x701A, 0x1D84    # in the HDMI OUT hot-plug handler: lcall to the build
+H_LAST, H_NOW, H_SUM = G + 15, G + 16, G + 17   # ticks of the last DRM InfoFrame and of now; checksum of the one sent
+H_ELEN, H_EBLK = G + 0x18, G + 0x19       # the monitor's HDR static metadata block: length, bytes (up to 8)
+TICK = 0x27                   # IRAM: low byte of a counter timer 0 raises every 5 ms (24 MHz * 5000 us / 1024 = 117)
+DRM_TIMEOUT = 40              # ticks (200 ms) without a DRM InfoFrame: the source stopped sending HDR
+DRM_HB, DRM_PB = 0xE4C0, 0xE4C4           # received DRM InfoFrame: version, length; PB0 (checksum), PB1..PB26
+PKT_STS, PKT_CLR = 0xEF80, 0xEF88         # packet flags (bit 30 = DRM InfoFrame), write 1 to clear
+TX_EN, TX_PKT, TX_DATA, TX_DVI = 0xFB0E, 0xFB09, 0xFB0D, 0xFB03   # HDMI OUT InfoFrames: enable bits (2 = DRM),
+                                          # version / type / length, checksum and payload; bit 0 = DVI output
+
+
+def emit_drm(a):
+    """HDR metadata, every 32 passes (16 after the range step): while the source sends DRM InfoFrames, send the last
+    one on HDMI OUT, and stop 200 ms after the last one. As open-ms2130 does it. It is written again when its checksum
+    changes, or when the factory code wrote another InfoFrame since (it sets the output up again after a mode change,
+    which loses ours). Uses a, r4-r7, dptr."""
+    a.label("DRM")
+    mov_dptr(a, H_NOW)
+    a.emit(0xE5, TICK, 0xF0)                                # kept for a check over HID
+    mov_dptr(a, PKT_STS)
+    a.emit(0xE0)                                            # the first byte latches the word
+    mov_dptr(a, PKT_STS + 3)
+    a.emit(0xE0, 0x20, 0xE6, ("rel", "DPKT"))               # bit 30: a DRM InfoFrame came in
+    mov_dptr(a, TX_EN)
+    a.emit(0xE0, 0x30, 0xE2, ("rel", "DEND"))               # not sending one: done
+    mov_dptr(a, H_LAST)
+    a.emit(0xE0, 0xFE, 0xE5, TICK, 0xC3, 0x9E, 0xC3, 0x94, DRM_TIMEOUT, 0x40, ("rel", "DEND"))   # younger: keep it
+    a.label("DOFF")
+    mov_dptr(a, TX_EN)
+    a.emit(0xE0, 0x54, 0xFB, 0xF0)
+    a.label("DEND")
+    a.emit(0x22)
+    a.label("DPKT")
+    mov_dptr(a, PKT_CLR)
+    a.emit(0xE4, 0xF0, 0xA3, 0xF0, 0xA3, 0xF0, 0xA3, 0x74, 0x40, 0xF0)     # clear bit 30 only (the last byte writes)
+    mov_dptr(a, H_LAST)
+    a.emit(0xE5, TICK, 0xF0)
+    mov_dptr(a, TX_DVI)
+    a.emit(0xE0, 0x20, 0xE0, ("rel", "DOFF"))               # DVI output: no InfoFrames
+    mov_dptr(a, DRM_HB)
+    a.emit(0xE0, 0xB4, 0x01, ("rel", "DEND"), 0xA3, 0xE0, 0xB4, 26, ("rel", "DEND"))   # version 1, 26 bytes
+    mov_dptr(a, DRM_PB)
+    a.emit(0xE0, 0xFD)                                      # r5 = PB0, its checksum
+    mov_dptr(a, TX_EN)
+    a.emit(0xE0, 0x30, 0xE2, ("rel", "DSEND"))              # not sending one yet
+    mov_dptr(a, TX_PKT + 1)
+    a.emit(0xE0, 0xB4, 0x87, ("rel", "DSEND"))              # another InfoFrame was written after it: the factory code
+                                                            # set the output up again (about 2 s after a mode change)
+    mov_dptr(a, H_SUM)
+    a.emit(0xE0, 0x6D, 0x60, ("rel", "DEND"))               # the same one: done
+    a.label("DSEND")
+    mov_dptr(a, H_SUM)
+    a.emit(0xED, 0xF0)
+    mov_dptr(a, TX_EN)
+    a.emit(0xE0, 0x54, 0xFB, 0xF0)
+    mov_dptr(a, TX_PKT)
+    a.emit(0x74, 0x01, 0xF0, 0xA3, 0x74, 0x87, 0xF0, 0xA3, 0x74, 26, 0xF0, 0x7C, (0x87 + 1 + 26) & 0xFF, 0x7F, 0x00)
+    a.label("DCPY")
+    a.emit(0xEF, ("acall", "PBP"), 0xE0, 0xFD, 0x2C, 0xFC, 0xED)   # PB[r7], in order for the latch; r4 adds them up
+    mov_dptr(a, TX_DATA)
+    a.emit(0xF0, 0x0F, 0xBF, 27, ("rel", "DCPY"))
+    a.emit(0xEC, 0x70, ("rel", "DRET"))                     # bad checksum: leave it off, so the next one is sent
+    mov_dptr(a, TX_EN)
+    a.emit(0xE0, 0x44, 0x04, 0xF0)
+    a.label("DRET")
+    a.emit(0x22)
+    a.label("PBP")
+    a.emit(0x24, DRM_PB & 0xFF, 0xF5, 0x82, 0x75, 0x83, DRM_PB >> 8, 0x22)
+
+
+def emit_edid(a):
+    """Called instead of the factory EDID build. Before it, keeps the monitor's HDR static metadata block (CTA-861
+    extended tag 6, up to 8 bytes); after it, puts the block back in front of the detailed timings if the last bytes
+    of the padding are free, and fixes the checksum. Leaves r1-r3 (the build's argument) alone; uses a, b, r0, r4-r7."""
+    a.label("EDID")
+    mov_dptr(a, H_ELEN)
+    a.emit(0xE4, 0xF0, ("acall", "CHK"), 0x40, ("rel", "BUILD"), 0x7F, 0x04)    # r6 = d (timings), r7 = first block
+    a.label("SCAN")
+    a.emit(0xEF, 0xC3, 0x9E, 0x50, ("rel", "BUILD"))        # past the data blocks: none
+    a.emit(0xEF, ("acall", "CTAP"), 0xE0, 0xFD, 0x54, 0x1F, 0xFC)   # r5 = block header, r4 = its length
+    a.emit(0xED, 0x54, 0xE0, 0xB4, 0xE0, ("rel", "NEXTB"))  # tag 7: extended
+    a.emit(0xA3, 0xE0, 0xB4, 0x06, ("rel", "NEXTB"))        # extended tag 6: HDR static metadata
+    a.emit(0xEC, 0xC3, 0x94, 0x08, 0x50, ("rel", "NEXTB"))  # more than 8 bytes in all: leave it
+    a.emit(0x0C, 0xEC)
+    mov_dptr(a, H_ELEN)
+    a.emit(0xF0, 0x78, 0x00)                                # n = length + 1; r0 = j
+    a.label("SAVE")
+    a.emit(0xEF, 0x28, ("acall", "CTAP"), 0xE0, 0xF5, 0xF0, 0xE8, ("acall", "BLKP"), 0xE5, 0xF0, 0xF0)
+    a.emit(0x08, 0xE8, 0x6C, 0x70, ("rel", "SAVE"), 0x80, ("rel", "BUILD"))
+    a.label("NEXTB")
+    a.emit(0xEF, 0x2C, 0x04, 0xFF, 0x80, ("rel", "SCAN"))   # r7 += length + 1
+    a.label("BUILD")
+    a.emit(0x12, EDID_BUILD >> 8, EDID_BUILD & 0xFF)
+    mov_dptr(a, H_ELEN)
+    a.emit(0xE0, 0xFC, 0x60, ("rel", "EOUT"), ("acall", "CHK"), 0x40, ("rel", "EOUT"))   # r4 = n
+    a.emit(0x74, 127, 0xC3, 0x9C, 0xF8, 0xC3, 0x9E, 0x40, ("rel", "EOUT"), 0xE8, 0xFF)   # r0 = r7 = 127 - n, >= d
+    a.label("ZERO")
+    a.emit(0xEF, ("acall", "CTAP"), 0xE0, 0x70, ("rel", "EOUT"), 0x0F, 0xBF, 127, ("rel", "ZERO"))   # last n are free
+    a.label("SHIFT")
+    a.emit(0xE8, 0x6E, 0x60, ("rel", "COPY"), 0x18, 0xE8, ("acall", "CTAP"), 0xE0, 0xF5, 0xF0)   # move d .. 126 - n
+    a.emit(0xE8, 0x2C, ("acall", "CTAP"), 0xE5, 0xF0, 0xF0, 0x80, ("rel", "SHIFT"))             # up by n
+    a.label("COPY")
+    a.emit(0x7D, 0x00, 0x78, 0x00)                          # r5 = sum of the block, r0 = j
+    a.label("PUT")
+    a.emit(0xE8, ("acall", "BLKP"), 0xE0, 0xF5, 0xF0, 0x2D, 0xFD, 0xE8, 0x2E, ("acall", "CTAP"), 0xE5, 0xF0, 0xF0)
+    a.emit(0x08, 0xE8, 0x6C, 0x70, ("rel", "PUT"))
+    mov_dptr(a, CTA + 2)
+    a.emit(0xE0, 0x2C, 0xF0, 0xED, 0x2C, 0xF5, 0xF0)        # d += n; b = what was added
+    mov_dptr(a, CTA + 127)
+    a.emit(0xE0, 0xC3, 0x95, 0xF0, 0xF0)                    # checksum -= b
+    a.label("EOUT")
+    a.emit(0x22)
+    a.label("CHK")                                          # C = 0 and r6 = d (4..127) if the block is CTA-861
+    mov_dptr(a, CTA)
+    a.emit(0xE0, 0xB4, 0x02, ("rel", "BAD"), 0xA3, 0xA3, 0xE0, 0xFE, 0x20, 0xE7, ("rel", "BAD"), 0xC3, 0x94, 0x04, 0x22)
+    a.label("BAD")
+    a.emit(0xD3, 0x22)
+    a.label("CTAP")
+    a.emit(0x24, CTA & 0xFF, 0xF5, 0x82, 0x75, 0x83, CTA >> 8, 0x22)
+    a.label("BLKP")
+    a.emit(0x24, H_EBLK & 0xFF, 0xF5, 0x82, 0x75, 0x83, H_EBLK >> 8, 0x22)
+
+
+def extras(org, hdr=False):
     a = Asm(org)
-    emit_range(a)
+    emit_range(a, "OTHER" if hdr else "REND")
+    if hdr:
+        a.label("OTHER")
+        a.emit(0xB4, 0x10, ("rel", "DEND"))                 # 16 passes after the range step
+        emit_drm(a)
+        emit_edid(a)
     return a.assemble()
 
 
@@ -437,13 +576,15 @@ def shrink(fw):
     return INIT + len(new), INIT_END
 
 
-def build(image):
+def build(image, hdr=False):
     ok, text = check(image)
     if not ok:
         sys.exit(f"Input image is not valid: {text}")
     fw = bytearray(image)
     expected = {CALL_SITE: bytes([0x12, NEXT >> 8, NEXT & 0xFF, 0x80]), WD_SITE: bytes.fromhex("90f620e030e0"),
                 WD_SKIP: bytes.fromhex("907f02"), TIMING: OLD_TIMING}
+    if hdr:
+        expected[EDID_CALL] = bytes([0x12, EDID_BUILD >> 8, EDID_BUILD & 0xFF])
     if int.from_bytes(fw[2:4], "big") != CODE_LEN or any(fw[HDR + a:HDR + a + len(v)] != v for a, v in expected.items()):
         sys.exit("This is not the firmware build the patch was made for (or it is already patched)")
     code, labels = routine(CODE_LEN, EXTRA_ORG)
@@ -455,10 +596,12 @@ def build(image):
     fw[HDR + WD_SITE:HDR + WD_SITE + 3] = b"\x02" + labels["WD"].to_bytes(2, "big")
     fw[HDR + TIMING:HDR + TIMING + 21] = NEW_TIMING
     free = shrink(fw)                                       # moves the timing record, so after it
-    extra = extras(EXTRA_ORG)[0]
+    extra, xlabels = extras(EXTRA_ORG, hdr)
     if not free[0] <= EXTRA_ORG <= free[1] - len(extra):
         sys.exit("No room for the v7 additions")
     fw[HDR + EXTRA_ORG:HDR + EXTRA_ORG + len(extra)] = extra
+    if hdr:
+        fw[HDR + EDID_CALL + 1:HDR + EDID_CALL + 3] = xlabels["EDID"].to_bytes(2, "big")
     free = (EXTRA_ORG + len(extra), free[1])
     print(f"Free for more code: {free[1] - free[0]} bytes at ROM {free[0]:#06x}")
     fw[2:4] = length.to_bytes(2, "big")
@@ -518,13 +661,14 @@ def main():
         return show_log()
     if sys.argv[1:2] == ["target"] and len(sys.argv) == 3 and sys.argv[2].isdigit() and int(sys.argv[2]) < 256:
         return set_target(int(sys.argv[2]))
-    if len(sys.argv) != 3:
+    args = [x for x in sys.argv[1:] if x != "--hdr"]
+    if len(args) != 2 or len(sys.argv) > 4:
         sys.exit(__doc__)
-    with open(sys.argv[1], "rb") as f:
-        fw = build(f.read())
-    with open(sys.argv[2], "xb") as f:
+    with open(args[0], "rb") as f:
+        fw = build(f.read(), "--hdr" in sys.argv[1:])
+    with open(args[1], "xb") as f:
         f.write(fw)
-    print(f"Wrote {sys.argv[2]}: {check(fw)[1]}")
+    print(f"Wrote {args[1]}: {check(fw)[1]}")
 
 
 if __name__ == "__main__":

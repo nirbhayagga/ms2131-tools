@@ -10,15 +10,18 @@ import patch_1440p as p  # noqa: E402
 ORG = p.CODE_LEN
 CODE, LABELS = p.routine(ORG)
 EXTRA, XLABELS = p.extras(p.EXTRA_ORG)
+HEXTRA, HLABELS = p.extras(p.EXTRA_ORG, hdr=True)
 MODE = {p.IN_SIZE: (0x0A, 0, 0x05, 0xA0), p.OUT_SIZE: (0x0A, 0, 0x05, 0xA0), 0xF007: (3,), 0xD121: (3, 1, 0x4A, 0xF4),
         0xF586: (0x0F,), 0xF594: (0, 0, 0x10, 0xC0, 3, 0xC0, 3), 0xF601: (0x4B,), 0xF606: (0x80, 7), 0xF660: (0x80, 7, 0x38, 4)}
 
 
 class Cpu:
-    def __init__(self, fmt=2):
+    def __init__(self, fmt=2, hdr=False):
         self.code = bytearray(0x10000)
         self.code[ORG:ORG + len(CODE)] = CODE
-        self.code[p.EXTRA_ORG:p.EXTRA_ORG + len(EXTRA)] = EXTRA
+        self.extra = HEXTRA if hdr else EXTRA
+        self.code[p.EXTRA_ORG:p.EXTRA_ORG + len(self.extra)] = self.extra
+        self.stubs = {}                # firmware functions the routine calls: address -> python function
         self.x, self.writes, self.cleared = {0xEF80: 0, 0xEF81: 0, 0xEF82: 0x0B, 0xEF83: 0}, [], set()
         for base, vals in MODE.items():
             for i, v in enumerate(vals):
@@ -94,7 +97,11 @@ class Cpu:
         """Run until the routine leaves to firmware code; returns that address."""
         sp0, stack = self.sfr[0x81], []
         for _ in range(limit):
-            if not ORG <= pc < ORG + len(CODE) + extra and not p.EXTRA_ORG <= pc < p.EXTRA_ORG + len(EXTRA):
+            if not ORG <= pc < ORG + len(CODE) + extra and not p.EXTRA_ORG <= pc < p.EXTRA_ORG + len(self.extra):
+                if pc in self.stubs:
+                    self.stubs[pc](self)
+                    pc = stack.pop()
+                    continue
                 if pc == p.DELAY:
                     self.delays += 1
                     pc = stack.pop()
@@ -104,7 +111,8 @@ class Cpu:
             op, b1, b2 = self.code[pc], self.code[pc + 1], self.code[pc + 2]
             rel = lambda b: b - 256 if b > 127 else b   # noqa: E731
             r, n = op & 7, pc + 1
-            if op == 0x02: n = b1 << 8 | b2
+            if op & 0x1F == 0x11: stack.append(pc + 2); n = (pc + 2) & 0xF800 | (op >> 5) << 8 | b1
+            elif op == 0x02: n = b1 << 8 | b2
             elif op == 0x12: stack.append(pc + 3); n = b1 << 8 | b2
             elif op == 0x22: n = stack.pop()
             elif op == 0x90: self.sfr[0x83], self.sfr[0x82] = b1, b2; n = pc + 3
@@ -413,6 +421,231 @@ class RangeTest(unittest.TestCase):
             cpu.run()
             changed += [n for addr, _ in cpu.writes if addr == p.CSC]
         self.assertEqual(changed, [31], "written once, at the 32nd pass, then left alone")
+
+
+def cta_blocks(blk):
+    """Data blocks of a CTA-861 extension block, as byte strings."""
+    out, i = [], 4
+    while i < blk[2]:
+        out.append(bytes(blk[i:i + (blk[i] & 31) + 1]))
+        i += (blk[i] & 31) + 1
+    return out
+
+
+def make_edid(blocks, dtds=2, tag=2):
+    """A 256-byte EDID: a dummy base block and a CTA-861 block with these data blocks and some 18-byte timings."""
+    base = bytearray(128)
+    base[0:8] = bytes.fromhex("00ffffffffffff00")
+    base[126] = 1
+    base[127] = -sum(base[:127]) & 255
+    cta = bytearray(128)
+    cta[0:4] = bytes([tag, 3, 4 + sum(len(b) for b in blocks), 0xF1])
+    pos = 4
+    for b in blocks:
+        cta[pos:pos + len(b)] = b
+        pos += len(b)
+    for k in range(dtds):
+        cta[pos:pos + 18] = bytes([0x02 + k, 0x3A] + [0x80 + k] * 15 + [0x1E])
+        pos += 18
+    cta[127] = -sum(cta[:127]) & 255
+    return bytes(base + cta)
+
+
+def factory_build(cpu):
+    """Stands in for the factory build at 0x1d84: drops the HDR block and moves the timings up. cpu.fill (if set)
+    fills the padding up to that offset, as more timings would."""
+    assert (cpu.ram[3], cpu.ram[2], cpu.ram[1]) == (0x01, 0x1A, 0xF6), "the build's argument was changed"
+    cpu.builds += 1
+    blk = bytearray(cpu.x.get(p.CTA + i, 0) for i in range(128))
+    if blk[0] != 2:
+        return
+    kept = [b for b in cta_blocks(blk) if not (b[0] >> 5 == 7 and b[1] == 6)]
+    body = b"".join(kept) + bytes(blk[blk[2]:127]).rstrip(b"\0")
+    new = bytearray(128)
+    new[0:4] = blk[0:4]
+    new[2] = 4 + sum(len(b) for b in kept)
+    new[4:4 + len(body)] = body
+    if getattr(cpu, "fill", None):
+        new[4 + len(body):cpu.fill] = b"\x55" * (cpu.fill - 4 - len(body))
+    new[127] = -sum(new[:127]) & 255
+    for i, v in enumerate(new):
+        cpu.x[p.CTA + i] = v
+
+
+def reference(built, block):
+    """What the --hdr step should make of the factory build: the block in front of the timings, if the last bytes
+    before the checksum are free."""
+    d, n = built[2], len(block)
+    if not block or built[0] != 2 or not 4 <= d <= 127 or 127 - n < d or any(built[127 - n:127]):
+        return bytes(built)
+    out = bytearray(built[:d] + block + built[d:127 - n] + b"\0")
+    out[2] = d + n
+    out[127] = -sum(out[:127]) & 255
+    return bytes(out)
+
+
+HDR_BLOCK = bytes.fromhex("e6060501636339")         # a 400-nit monitor: SDR, PQ; static metadata type 1
+VIDEO, VSDB, COLOR = bytes.fromhex("4410040302"), bytes.fromhex("65030c001000"), bytes.fromhex("e305c000")
+
+
+class HdrEdidTest(unittest.TestCase):
+    """--hdr: the monitor's HDR block goes back into the EDID the factory build makes for the source."""
+
+    def build(self, edid, fill=None, hdr=True):
+        cpu = Cpu(hdr=hdr)
+        cpu.builds, cpu.fill = 0, fill
+        cpu.x.update({p.EDID_BUF + i: v for i, v in enumerate(edid)})
+        cpu.ram[1], cpu.ram[2], cpu.ram[3] = 0xF6, 0x1A, 0x01
+        if hdr:
+            cpu.stubs[p.EDID_BUILD] = factory_build
+            self.assertEqual(cpu.call(HLABELS["EDID"]), p.NEXT)
+        else:
+            factory_build(cpu)
+        self.assertEqual(cpu.builds, 1)
+        return bytes(cpu.x.get(p.CTA + i, 0) for i in range(128))
+
+    def check(self, edid, block, fill=None):
+        built = self.build(edid, fill, hdr=False)
+        got = self.build(edid, fill)
+        self.assertEqual(got, reference(built, block))
+        self.assertEqual(sum(got) & 255, 0, "checksum")
+        return got != built
+
+    def test_block_goes_back(self):
+        for dtds in range(6):
+            with self.subTest(dtds=dtds):
+                edid = make_edid([VIDEO, VSDB, HDR_BLOCK, COLOR], dtds)
+                self.assertTrue(self.check(edid, HDR_BLOCK))
+                self.assertEqual(cta_blocks(self.build(edid)), [VIDEO, VSDB, COLOR, HDR_BLOCK])
+
+    def test_room(self):
+        edid = make_edid([VIDEO, VSDB, HDR_BLOCK, COLOR], 2)
+        self.assertTrue(self.check(edid, HDR_BLOCK, fill=120), "exactly 7 bytes free")
+        self.assertFalse(self.check(edid, HDR_BLOCK, fill=121), "6 bytes free")
+        self.assertFalse(self.check(edid, HDR_BLOCK, fill=127), "none")
+
+    def test_left_as_built(self):
+        cases = {"no HDR block": make_edid([VIDEO, VSDB, COLOR], 2),
+                 "block longer than 8 bytes": make_edid([VIDEO, bytes.fromhex("e8060501636339aa00"), COLOR], 2),
+                 "not CTA-861": make_edid([VIDEO, VSDB, HDR_BLOCK], 2, tag=0xF0)}
+        for name, edid in cases.items():
+            with self.subTest(name):
+                self.assertFalse(self.check(edid, b""))
+
+    def test_longest_block(self):
+        block = bytes.fromhex("e706050163633901")        # 8 bytes in all
+        self.assertTrue(self.check(make_edid([VIDEO, block, COLOR], 3), block))
+
+
+def drm_packet(eotf=2, maxcll=1000):
+    """PB0 (checksum) .. PB26 of a DRM InfoFrame."""
+    pb = [0, eotf, 0] + [0x11] * 20 + [maxcll & 255, maxcll >> 8, 0x90, 0x01]
+    pb[0] = -(0x87 + 1 + 26 + sum(pb)) & 255
+    return pb
+
+
+class HdrDrmTest(unittest.TestCase):
+    """--hdr: the source's DRM InfoFrame is sent on HDMI OUT while it keeps coming, every 32 passes."""
+
+    def setUp(self):
+        self.cpu = Cpu(fmt=1, hdr=True)
+        self.cpu.x.update({p.TX_EN: 0x60, p.TX_DVI: 0, p.DRM_HB: 1, p.DRM_HB + 1: 26})
+        self.cpu.ram[p.TICK] = 100
+
+    def receive(self, pb):
+        self.cpu.x.update({p.DRM_PB + i: v for i, v in enumerate(pb)})
+        self.cpu.x[0xEF83] |= 0x40
+
+    def tick(self, ticks=1):
+        """One run of the DRM step (the pass counter is set so that it is due), some 5 ms ticks later."""
+        self.cpu.ram[p.TICK] = self.cpu.ram[p.TICK] + ticks & 255
+        self.cpu.x[p.S_TICK] = 15
+        self.cpu.writes.clear()
+        self.assertEqual(self.cpu.run(), p.NEXT)
+        return [w for w in self.cpu.writes if w[0] >> 8 == 0xFB]
+
+    def sent(self, pb):
+        return [(p.TX_EN, 0x60), (p.TX_PKT, 1), (p.TX_PKT + 1, 0x87), (p.TX_PKT + 2, 26)] + \
+               [(p.TX_DATA, v) for v in pb] + [(p.TX_EN, 0x64)]
+
+    def test_sent_once_then_kept(self):
+        pb = drm_packet()
+        self.receive(pb)
+        self.assertEqual(self.tick(), self.sent(pb))
+        self.assertEqual(self.cpu.x[0xEF83] & 0x40, 0, "flag cleared")
+        for _ in range(20):                                  # the same one again and again: nothing to write
+            self.receive(pb)
+            self.assertEqual(self.tick(3), [])
+        self.receive(drm_packet(maxcll=400))                 # new light levels: sent again
+        self.assertEqual(self.tick(), self.sent(drm_packet(maxcll=400)))
+
+    def test_stops_200_ms_after_the_last_one(self):
+        self.receive(drm_packet())
+        self.tick()
+        self.assertEqual(self.tick(p.DRM_TIMEOUT - 1), [])
+        self.assertEqual(self.tick(1), [(p.TX_EN, 0x60)])
+        self.assertEqual(self.tick(200), [], "and stays off, also when the tick counter wraps")
+        self.receive(drm_packet())                           # HDR again
+        self.assertEqual(self.tick(), self.sent(drm_packet()))
+
+    def test_tick_wraps(self):
+        self.cpu.ram[p.TICK] = 250
+        self.receive(drm_packet())
+        self.tick()
+        self.assertEqual(self.tick(30), [], "250 + 30 wraps to 24: still young")
+        self.assertEqual(self.tick(20), [(p.TX_EN, 0x60)])
+
+    def test_bad_checksum_is_not_switched_on(self):
+        pb = drm_packet()
+        bad = pb[:5] + [pb[5] ^ 1] + pb[6:]
+        self.receive(bad)
+        self.assertEqual(self.tick()[-1], (p.TX_DATA, bad[-1]), "written, but not switched on")
+        self.assertEqual(self.cpu.x[p.TX_EN], 0x60)
+        self.receive(pb)
+        self.assertEqual(self.tick(), self.sent(pb))
+
+    def test_output_dropped_it(self):
+        pb = drm_packet()
+        self.receive(pb)
+        self.tick()
+        self.cpu.x[p.TX_EN] = 0x60                           # the factory code set the output up again
+        self.receive(pb)
+        self.assertEqual(self.tick(), self.sent(pb))
+
+    def test_other_infoframe_written_since(self):
+        pb = drm_packet()
+        self.receive(pb)
+        self.tick()
+        self.cpu.x.update({p.TX_PKT: 1, p.TX_PKT + 1: 0x84, p.TX_PKT + 2: 10})   # the factory code sent its audio one
+        self.receive(pb)
+        self.assertEqual(self.tick(), self.sent(pb))
+        self.receive(pb)
+        self.assertEqual(self.tick(), [])
+
+    def test_nothing_sent(self):
+        cases = {"DVI output": {p.TX_DVI: 1}, "version 2": {p.DRM_HB: 2}, "length 27": {p.DRM_HB + 1: 27}}
+        for name, regs in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.cpu.x.update(regs)
+                self.receive(drm_packet())
+                self.assertEqual([w for w in self.tick() if w[0] != p.TX_EN], [])
+                self.assertEqual(self.cpu.x[p.TX_EN], 0x60)
+
+    def test_only_its_flag_is_cleared(self):
+        self.cpu.x[0xEF82] = 0x04                            # AVI InfoFrame flag (bit 18), the genlock's
+        self.receive(drm_packet())
+        self.tick()
+        self.assertEqual(self.cpu.cleared, {bytes([0, 0, 0, 0x40])})
+        self.assertEqual(self.cpu.x[0xEF82], 0x04)
+
+    def test_without_hdr_nothing_is_sent(self):
+        cpu = Cpu(fmt=1)
+        cpu.x.update({p.TX_EN: 0x60, p.DRM_HB: 1, p.DRM_HB + 1: 26, 0xEF83: 0x40})
+        cpu.x.update({p.DRM_PB + i: v for i, v in enumerate(drm_packet())})
+        for _ in range(64):
+            cpu.run()
+        self.assertEqual([w for w in cpu.writes if w[0] >> 8 == 0xFB or w[0] >> 8 == 0xEF], [])
 
 
 class ShrinkTest(unittest.TestCase):
