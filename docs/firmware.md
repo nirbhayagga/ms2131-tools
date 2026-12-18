@@ -76,13 +76,18 @@ what belongs to this build and what was found on top of it.
 | XDATA | Content |
 |---|---|
 | `0x1bfb`, `0x1c21` | size of the HDMI input and of the USB output: width, height, big-endian |
-| `0x5c00`-`0x5c0f`, `0x5c40`-`0x5cff` | genlock state and log (unused by the factory firmware); `0x5c0e` counts passes for the v7 steps |
+| `0x5c00`-`0x5c0e`, `0x5c40`-`0x5cff` | genlock state and log (unused by the factory firmware); `0x5c0e` counts passes for the v7 steps |
+| `0x5c0f`-`0x5c11`, `0x5c18`-`0x5c20` | `--hdr`: tick of the last DRM InfoFrame, tick now, checksum of the one sent; the monitor's HDR block (length, then up to 8 bytes) |
+| `0x1af6`-`0x1bf5` | the monitor's EDID as read over DDC; the factory code rebuilds it here, in place, for the source (call at `0x701a` to `0x1d84`) |
 | `0x1f78` | the factory firmware's copy of `0xf039`, written to it when the input format changes |
 | `0xe3a0`, `0xe3a4` | AVI InfoFrame: header (bits 12:0 are 0 without one, for example from DVI), and PB1-PB4: colour space PB1 bits 6:5, RGB range Q PB3 bits 3:2, VIC PB4 (as open-ms2130 reads them) |
 | `0xf039` | input colour converter: bits 1:0 = 0 RGB, 1-3 YCbCr; bit 4 = RGB input is full range, scale it to 16-235 (found by open-ms2130; the factory firmware never sets it) |
 | `0xe160`-`0xe163` | input frame period in 24 MHz ticks, little-endian (found by open-ms2130) |
 | `0xe346`-`0xe347` | input frame counter, little-endian; stops at `0xffff` (about 18 minutes at 60 Hz) |
-| `0xef80`-`0xef83` | packet flags, a 32-bit word; bit 18 = AVI InfoFrame received. Write 1s to `0xef88`-`0xef8b` to clear |
+| `0xef80`-`0xef83` | packet flags, a 32-bit word; bit 18 = AVI InfoFrame received, bit 30 = DRM (HDR) InfoFrame. Write 1s to `0xef88`-`0xef8b` to clear |
+| `0xe4c0`, `0xe4c4`-`0xe4de` | received DRM InfoFrame: version, length; PB0 (checksum) to PB26 (found by open-ms2130) |
+| `0xfb09`-`0xfb0b`, `0xfb0d`, `0xfb0e` | HDMI OUT InfoFrames: version, type, length of the last one written (reads back); checksum and payload, one byte after the other; enable bits (6 AVI, 5 audio, 2 DRM) |
+| IRAM `0x26`-`0x27` | counter raised by timer 0 every 5 ms (24 MHz * 5000 us / 1024 = 117 counts, `0xf052`); 199 per second measured |
 | `0xeff4` | bit 2: packet decoder on; switching it off and on clears the input frame counter, but mutes the audio for 0.35 s |
 | `0xd121`-`0xd124` | memory PLL: 180 MHz from the factory, 210 MHz with the patch |
 | `0xf601` | `4b` = columns pass a half-pixel filter, `48` = filter off |
@@ -152,3 +157,15 @@ passes (about 4.5 ms) the v7 step works the range out as CTA-861 and open-ms2130
 VIC 0 or 1 full, other VICs limited; no AVI InfoFrame full) and sets `0xf039` bit 4 to match, only while the converter is
 in RGB mode and only when the bit has to change. On a card, grey bars from a laptop came out at Y 16-234 with both full-range
 (1440p60, bit set) and limited-range (1080p50, bit clear) input; without the step, full range came out at 0-255.
+
+**HDR on HDMI OUT (v7, `--hdr`).** The factory firmware leaves the monitor's HDR static metadata block (CTA-861 extended
+tag 6) out of the EDID it builds for the source, and never sends a DRM InfoFrame on HDMI OUT, so an HDR monitor there
+stays in SDR. With `--hdr`, the call to the EDID build is redirected: the step keeps the monitor's block (up to 8 bytes)
+before the build and puts it back in front of the detailed timings after it, if the last bytes before the checksum are
+free, and fixes the checksum. Every 32 passes (16 after the range step) it looks at packet flag bit 30: while DRM
+InfoFrames arrive it sends the last good one on HDMI OUT (`0xfb0e` bit 2), and switches it off 200 ms after the last
+one. It writes the packet again when its checksum changes, and when the factory code wrote another InfoFrame since:
+about 2 s after every mode change the factory code sets the output up again and writes its audio InfoFrame, which loses
+ours while bit 2 stays set. Checked on a card with a laptop (KDE HDR on and off) and a DisplayHDR 400 monitor: the
+source offered HDR, the monitor switched to HDR with correct colours, and back to SDR about 0.4 s after HDR was switched
+off. The capture gets the HDR picture as it is (washed out), so the option is off by default.

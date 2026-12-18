@@ -132,6 +132,17 @@ Results on one card:
 
 After a capture, `./patch_1440p.py log` shows what the genlock did; please add it to a bug report.
 
+**HDR monitors on HDMI OUT.** The factory firmware hides the monitor's HDR support from the source and doesn't pass HDR
+metadata on, so the monitor stays in SDR. Build with `--hdr` to change that:
+
+```
+./patch_1440p.py new.bin new-1440p.bin --hdr
+```
+
+The source then offers HDR when the monitor supports it, and the monitor switches to HDR with it. Off by default: with
+HDR on, the capture gets the HDR picture as it is, which looks washed out. Tested on one card with a laptop and a
+DisplayHDR 400 monitor; at 2560x1440 60 Hz the card's 300 MHz limit keeps it to 8-bit colour.
+
 **Extra risks:** this adds code that runs all the time, and it runs the card's memory at 210 instead of 180 MHz once
 1440p has been used. Captures of many hours have not been tested. Two more limits were measured by
 [open-ms2130](https://github.com/columna1/open-ms2130) on the related MS2130 and are not yet checked on the MS2131:
@@ -182,6 +193,8 @@ Next version of the 1440p firmware (v7), for cards that stay on the factory firm
 2. Sound: fewer clicks in the USB sound, by tuning the card's 48 kHz clock to the computer's.
 3. Sound: less hiss on the 3.5 mm output, by lowering the output gain instead of the level before it.
 4. Correct colours for full-range (PC) RGB: done, tested on a card with full- and limited-range input.
+5. HDR monitors on HDMI OUT (`--hdr`): done, tested on a card. The 480 freed bytes are now used up (8 left), so further
+   items need room found elsewhere first.
 
 Later, if there is room:
 
