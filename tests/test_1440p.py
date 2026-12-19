@@ -220,7 +220,7 @@ class RoutineTest(unittest.TestCase):
         cpu.x[0xF586] = 0x1F
         self.assertEqual(cpu.run(LABELS["WD"]), p.WD_SKIP)
 
-    def loop(self, period, rate, start, frames, latched=False, stall=(), stall_before=1, slip=(), no_input_from=None,
+    def loop(self, period, rate, start, frames, latched=False, stall=(), stall_before=1, slip={}, no_input_from=None,
              target=None, count=0, lost=lambda n: False, job=0, job_start=0):
         """Closed loop with a simulated card. Time is counted in main-loop passes.
 
@@ -231,7 +231,7 @@ class RoutineTest(unittest.TestCase):
         count: start value of the input frame counter. lost: input frames (by number) whose flag the routine never sees.
         job: length in passes of the factory job that runs every 4 timer ticks (20.14 ms), stops the loop and then clears
         all packet flags; about 8 on a card. job_start: ticks already counted at the start.
-        slip: output frames after which the output slips 3.7 ms (measured on the card after a HID command).
+        slip: {output frame: passes by which the next one starts late, because the host fetched the picture late}.
         Returns the distance from the target (in input frames) at every output frame start."""
         cpu = Cpu()
         ticks = round(24e6 / rate)                            # input frame period, 24 MHz ticks
@@ -270,8 +270,7 @@ class RoutineTest(unittest.TestCase):
                 cpu.x[0xF620] = 0
                 if last_in is not None:
                     off.append(((frame_start - last_in) / period - target + 0.5) % 1 - 0.5)
-                if len(off) in slip:
-                    frame_start += 0.222 * period
+                frame_start += slip.get(len(off), 0)
             if frozen:
                 frozen -= 1
                 if not frozen and in_job:                     # the job ends: flags gone, ticks counted again
@@ -293,7 +292,7 @@ class RoutineTest(unittest.TestCase):
                     limit = 300 if late_ok else 100 if job and len(off) < 20 else 40
                     self.assertLess(since, limit, "frame length written late in the frame")
                     late_ok = False
-                    self.assertTrue(1470 <= vt <= p.VT + p.GAIN_BIG * max(period, p.P0), vt)
+                    self.assertTrue(1470 <= vt <= p.LATE_VT, vt)
                     if latched:
                         vt_next = vt
                     else:
@@ -363,10 +362,20 @@ class RoutineTest(unittest.TestCase):
         for rate, start in ((59.94, 0.45), (60.0, 0.7), (59.95, 0.2), (50.0, 0.45), (49.96, 0.7)):
             for latched in (False, True):
                 with self.subTest(rate=rate, start=start, latched=latched):
-                    off = self.loop(117.2 * 60 / round(rate), rate, start, 70, latched, slip=(40,))
+                    off = self.loop(117.2 * 60 / round(rate), rate, start, 70, latched, slip={40: 26})
                     self.assertLess(max(off[20:40]), 0.035)
                     self.assertGreater(max(off[40:43]), 0.1, "the slip did not happen")
                     self.assertLess(max(off[50:]), 0.035, "not back within 10 frames")
+
+    def test_late_slip_costs_one_frame(self):
+        """Fixed at the first late reading, by a shorter (7) or a longer frame, and exactly enough: no second correction."""
+        for period, rate, slip in ((117.2, 59.95, 7), (117.2, 59.95, 12), (117.2, 59.95, 34), (140.7, 50.0, 12)):
+            for latched in (False, True):
+                with self.subTest(rate=rate, slip=slip, latched=latched):
+                    off = self.loop(period, rate, 0.5, 55, latched, slip={40: slip})
+                    self.assertGreater(off[40], 0.035, "the slip did not happen")
+                    self.assertLess(max(off[20:40] + off[41 + latched:]), 0.035)
+                    self.assertEqual([c for f, c in self.log(self.cpu) if f > 20], [2])
 
     def test_full_frame_counter(self):
         """The counter stops after 18 minutes at 60 Hz. The genlock must not depend on it."""

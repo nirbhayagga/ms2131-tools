@@ -22,9 +22,9 @@ metadata (DRM InfoFrame) is passed on to it. Off by default: the capture gets HD
 Method and assembler from https://github.com/danilobreda/ms2131-1440p-firmware (MIT). Different here: the addresses,
 the filter, shorter lines with a longer pause between frames, that all other modes keep the factory size limit, and the
 genlock: it takes input frames from the AVI InfoFrame flag (0xef82 bit 2) and output frame starts from the 0xf620 flag
-(found by https://github.com/columna1/open-ms2130), writes the frame length right after a frame start, acts on a big
-error only when two readings in a row agree and then fixes it in one step, and keeps a small log. docs/firmware.md has
-the details.
+(found by https://github.com/columna1/open-ms2130), writes the frame length right after a frame start, fixes a big error
+in one step (at once if the output is late, after a second reading if it seems early), and keeps a small log.
+docs/firmware.md has the details.
 """
 import sys
 
@@ -61,13 +61,13 @@ P_WINDOW = 40                 # readings further off are not tracked (a 45-pass 
 BIG, LATE_MAX = 5, 7          # errors from BIG passes on are big; late by up to LATE_MAX passes is fixed by a shorter frame
 GAIN_SMALL, GAIN_BIG = 3, 6   # lines per pass of error: about half the error, and the whole error (~6.5 lines per pass)
 S_GAIN = G + 16               # big gain picked at setup (G+14 is the v7 pass counter, G+15 the HDR step's)
-GAIN_BIG50 = GAIN_BIG - 1     # at 50 Hz a pass is ~5.4 lines: 6 would overshoot, and a longer frame (P - error passes) would
-                              # leave the output ~14 passes late again, forever
+GAIN_BIG50 = GAIN_BIG - 1     # at 50 Hz a pass is ~5.4 lines: 6 would overshoot
+LATE_VT = VT + VT // 2 - 5    # late by more than LATE_MAX passes: this minus error * gain. One input frame is VT / 2 lines at any
+                              # rate; 5 less because the gain is a little low, which puts errors of 8..30 passes right
 SETTLE = 2                    # output frames to wait after a big correction (it may take effect one frame later); also used
                               # as log code 2, so keep it
 STATE_MARK = 0xA8             # G: the genlock state is set, and its layout
 GL_STATE = (STATE_MARK, 0, 0, 0, P0, TARGET, 0, 0, 0, 0, LOG & 0xFF, 0, 0, 0)    # G..G+13
-assert GAIN_BIG * LATE_MAX <= VT & 0xFF and GAIN_SMALL * (BIG - 1) <= VT & 0xFF   # shorter frames change only the low byte
 TABLE = [(0xF584, (0xFF, 0xFF, 0x1F)),                        # one frame buffer (f584-f586, f594-f596) ...
          (0xF594, (0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x05)),   # ... and 2560 pixels per line (f597-f59a)
          # f601: column filter off (factory 4b); f604/f606: width in/out; f609: rows 1:1; f60c/f60e: height in/out
@@ -267,22 +267,21 @@ def emit_genlock(a):
     a.emit(0x24, 0x100 - BIG, 0x40, ("rel", "BIGE"))
     a.emit(0xE4, 0xF0, 0x75, 0xF0, GAIN_SMALL, 0x80, ("rel", "CORR"))   # small: about half the error
     a.label("BIGE")
-    a.emit(0xE0, 0x70, ("rel", "ACT"))                      # big, but the last reading was not:
-    a.emit(0x04, 0xF0, 0x74, 1, ("acall", "LOG"))       #   only note it (a stalled pass gives one bad reading)
+    a.emit(0xEC, 0x30, 0xE7, ("rel", "ACT"))                # late: real (the host fetched the picture late), fix it now
+    a.emit(0xE0, 0x70, ("rel", "ACT"))                      # early, but the last reading was not:
+    a.emit(0x04, 0xF0, 0x74, 1, ("acall", "LOG"))           #   only note it (a stalled main loop gives one such reading)
     a.label("NOMR")
     a.emit(0x80, ("rel", "NOM"))
-    a.label("ACT")                                          # big twice: fix it in one step, then wait
+    a.label("ACT")                                          # fix it in one step, then wait
     a.emit(0xE4, 0xF0, 0x15, 0x82, 0x74, SETTLE, 0xF0, ("acall", "LOG"))   # S_SETTLE: a = SETTLE = 2 is also the log code
-    a.emit(0xEC, 0x20, 0xE7, ("rel", "BJ"))                 # early: a longer frame
-    a.emit(0x24, 0x100 - (LATE_MAX + 1), 0x50, ("rel", "BJ"))   # late by more than a shorter frame can take:
-    a.emit(0xED, 0xC3, 0x9C, 0xFA, 0x7C, 0xFF)              #   a longer frame, early by P - error
-    a.label("BJ")
     mov_dptr(a, S_GAIN)
     a.emit(0xE0, 0xF5, 0xF0)                                # b = big gain, picked at setup
     a.label("CORR")
     a.emit(0xEA, 0xA4, 0xFA, 0xAB, 0xF0)                    # r3:r2 = |error| * gain, in lines
     a.emit(0xEC, 0x20, 0xE7, ("rel", "LONG"))
-    a.emit(0x74, VT & 0xFF, 0xC3, 0x9A, 0xFA, 0x7B, VT >> 8, 0x80, ("rel", "WR"))   # late: VT - lines
+    a.emit(0x24, 0x100 - (LATE_MAX + 1), 0x74, VT & 0xFF, 0x7D, VT >> 8, 0x50, 0x04)   # late: VT - lines, or if that is
+    a.emit(0x74, LATE_VT & 0xFF, 0x7D, LATE_VT >> 8)        #   too short for the picture, one input frame more
+    a.emit(0xC3, 0x9A, 0xFA, 0xED, 0x9B, 0xFB, 0x80, ("rel", "WR"))
     a.label("NOM")
     a.emit(0xE4, 0xFA, 0xFB)                                # nominal: VT + 0
     a.label("LONG")
@@ -293,7 +292,7 @@ def emit_genlock(a):
     mov_dptr(a, 0xF620)
     a.emit(0x74, 0x01, 0xF0)                                # apply, and set the flag for the next frame start
     a.emit(("ajmp", "DONE"))
-    a.label("LOG")                                          # a = code: 1 big once, 2 big twice (corrected), 3 no input;
+    a.label("LOG")                                          # a = code: 1 early once (ignored), 2 corrected, 3 no input;
     a.emit(0xFE, 0x24, (S_LOGI & 0xFF), 0xF5, 0x82)         # dptr points into G..G+0xff at every call
     a.emit(0xE0, 0x04, 0x60, 0x01, 0xF0)                    # count it at G+10+code, at most 255
     mov_dptr(a, S_FRAME)

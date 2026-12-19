@@ -140,20 +140,31 @@ The routine counts main-loop passes (about 117 per input frame at 60 Hz, tracked
 At each output frame start it compares the passes since the last input frame (modulo one input frame) with the target,
 26/256 of an input frame. A sweep with moving video had no torn frames from 16 to 36, some at 12 and all at 40
 (open-ms2130 found 252 to 20 on the MS2130, with an input event from `0xe160`). Errors below 5
-passes (about 32 lines) change the next frame by 3 lines per pass. A bigger error counts only if the reading before was
-big too, so one odd reading does not cause a jump (a main-loop stall between an input frame and the output frame
-start gives one). Then one frame is changed by the whole error, 6 lines
-per pass: shorter if it is late by up to 7 passes, otherwise longer by up to one input frame. The next 2 frames keep
-the normal length while that takes effect. In the emulator it locks within 8 frames from any start at the measured
-loop speed (19 if the loop runs a quarter faster or slower) and is back within 10 frames after a 3.7 ms slip. The two-reading rule, the one-step correction and `0xf620`
-follow open-ms2130's genlock.
+passes (about 32 lines) change the next frame by 3 lines per pass. A bigger error is fixed in one frame, and the next 2
+frames keep the normal length while that takes effect:
+
+- **Late:** fixed at once. The output really does fall behind when the USB host fetches a picture late (a busy PC is
+  enough). By up to 7 passes it is fixed by a shorter frame (6 lines per pass). More than that would cut into the
+  picture, so the frame gets longer instead, to one input frame later: 759 lines, which is half an output frame at any
+  rate, minus the error. The routine uses 754 - 6 lines per pass; a pass is closer to 6.5 lines, and with 5 lines less
+  errors of 8 to 30 passes come out within 2 passes.
+- **Early:** fixed, by a longer frame, only if the reading before was early too. A main-loop stall between an input
+  frame and the output frame start gives one such reading, and nothing has moved then.
+
+Up to 2026-12-18 late errors needed two readings as well, and the long frame was counted in passes from the other side,
+(117 - error) x 6 lines, which is about 8 passes short. In two 25-minute recordings from an Xbox most slips were 5 to 15
+passes. Each one was corrected a frame later than possible, and those over 7 passes a second time 4 frames after that.
+In the emulator such a slip of 8 passes or more left 6 or 7 output frames in the wrong place, and now 1 or 2.
+
+In the emulator the genlock locks within 8 frames from any start at the measured loop speed (19 if the loop runs a
+quarter faster or slower). The one-step correction, the two readings and `0xf620` follow open-ms2130's genlock.
 
 **The factory's 20 ms job.** The main loop runs the job at `0x2e8a` (watching the HDMI input) every 4 ticks of timer 0,
 which is 20.14 ms. It stops the loop for about 8 passes, close to 1 ms, and then clears all packet flags. When it falls
 between an input frame and the output frame start, the count comes out 8 passes short; when it falls on an input frame,
 the flag is gone. At 60 Hz that spoiled one reading in 29 output frames (48 jobs = 58 input frames), which the
-two-reading rule ignored. A 50 Hz frame takes 20.01 ms, so there the job moves through the frame by only one pass per
-frame. Every 81 output frames, several readings in a row were wrong or missing, and the genlock corrected errors that
+two-reading rule for early errors ignored. A 50 Hz frame takes 20.01 ms, so there the job moves through the frame by
+only one pass per frame. Every 81 output frames, several readings in a row were wrong or missing, and the genlock corrected errors that
 were not there: 56 of 500 captured frames were torn. While the single buffer is active, the job therefore starts only
 32 to 80 passes after an input frame. Away from both events it disturbs nothing, and it waits less than 15 ms. On the
 card that left no torn frame in 500 at 50 Hz, and the odd reading every 29 frames at 60 Hz is gone. After 8 ticks the
@@ -165,7 +176,7 @@ With longer lines instead of more lines, every part of the output frame takes 1.
 input, so the target phase stays the same. A pass is about 5.4 lines then, so big corrections use 5 lines per pass.
 
 **Log.** `0x5c40`-`0x5cff` holds the last 48 events, 4 bytes each: output frame number (little-endian), error in
-passes (signed, + = late) and a code: 1 = big error seen once and ignored, 2 = big error corrected, 3 = no input frame
+passes (signed, + = late) and a code: 1 = early error seen once and ignored, 2 = big error corrected, 3 = no input frame
 for 255 passes. `0x5c0b`-`0x5c0d` count the codes (up to 255), `0x5c0a` points to the next entry and `0x5c08` counts output
 frames (`0x5c06` up to v6, which has `a7` instead of `a8` at `0x5c00`).
 `./patch_1440p.py log` prints it. Read it after a capture and before the next one, because setting up 1440p clears
