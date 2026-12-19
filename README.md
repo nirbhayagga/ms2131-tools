@@ -116,22 +116,25 @@ that for uncompressed (YUYV) video:
 It only accepts firmware build `Mar 05 2025` (`./ms2131.py info original.bin` shows yours). Set the source to
 2560x1440 at 60 Hz and turn variable refresh rate off. A 50 Hz source is captured at 25 fps. All other modes, and MJPEG, use the factory settings.
 
-Results on one card:
+Results on one card (board `MS2131_V1.2_20230416`), with a laptop on Linux as the recorder:
 
-- A still test pattern arrived with every compared pixel right, in 30 of 30 starts.
-- Moving test video from a laptop at 60 Hz: 1 torn frame in 1800, the first one.
-- Xbox Series S at 2560x1440 60 Hz (it sends 8-bit RGB), 10 minutes of a game: 17,971 frames, none dropped, no gap over
-  50 ms. The genlock made 46 big corrections in that run, so a few frames may have torn. In 18 shorter captures (7
-  minutes in total) it made none after the first 6 frames. The cause is not known yet.
-- **Fixed on 2026-12-12:** versions before that lose the genlock once the source has been on for about 18 minutes, and the
-  picture can tear from then on. The input frame counter they use stops at 65535. The patch now uses a flag that the source
-  sets with every frame. Checked with the Xbox in a 5-minute capture of a game across that point: 8,990 frames, no gap over
-  40 ms, one genlock correction at the start and none after it. If you flashed an older version, build and flash it again;
-  until then, replugging the card gives you another 18 minutes.
+- A still test pattern from a laptop: the same picture in 30 of 30 starts. Every brightness value was within 2 of the
+  first start's, nothing was shifted, and a smooth grey ramp was within 2 of the pattern. That image was built
+  without `--no-sharpen`, so the chip's sharpening filter changed fine detail, the same way at every start.
+- Xbox Series S at 2560x1440 60 Hz (it sends 8-bit RGB), 25 minutes of a game: 44,957 frames, none lost after the first
+  two, no gap over 50 ms.
+- **Known limit: a torn frame now and then.** In that recording the output slipped 21 times, by 0.7 to 5 ms. Each slip
+  tears one frame: its bottom 60 to 90 lines still show the frame before. The output falls behind when the recording
+  PC fetches a picture late, and a busy PC makes it much worse: with a chat app redrawing its window on the recorder,
+  there were about 160 corrections in 13 minutes, and 3 in the 12 minutes after it was closed. So close what you
+  don't need while recording. About two thirds of the remaining slips came every 61.4 seconds; the cause is not known
+  yet.
+- The genlock keeps working however long the source has been on: the Xbox recordings ran past 18 minutes, where the
+  frame counter that development versions between v0.1.1 and this one used stops. No release has that bug.
 - Moving test pattern from a laptop at 50 Hz, captured at 25 fps: no torn frame in 500, and no genlock correction in 50
   seconds once it had locked.
-- Short tests at 60 Hz with the same laptop as source and recorder still show a small slip about once a minute, which
-  tears one or two frames. The cause is not known yet.
+- Drawing big pictures on the recording PC causes slips too: with a 1440p preview the card corrected about once a
+  second (OBS) or five times a second (`capture-view`). Record with the preview off or small.
 - Reading or writing the card with `ms2131.py` during a 1440p capture makes it tear briefly while it locks again.
 
 After a capture, `./patch_1440p.py log` shows what the genlock did; please add it to a bug report.
@@ -201,7 +204,8 @@ Next version of the 1440p firmware (v7), for cards that stay on the factory firm
 5. HDR monitors on HDMI OUT (`--hdr`): done, tested on a card.
 6. 1440p from 50 Hz sources, at 25 fps: done, tested on a card.
 
-The freed bytes are now used up (5 left with `--hdr`), so further items need room found elsewhere first.
+The freed bytes are now used up (3 left with `--hdr`, none in the main routine), so further items need room found
+elsewhere first.
 
 Later, if there is room:
 
