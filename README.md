@@ -228,5 +228,7 @@ The flash protocol comes from [steve-m/ms213x_flash](https://github.com/steve-m/
 switch was first described by [steve-m/ms2130_patcher](https://github.com/steve-m/ms2130_patcher) and
 [danilobreda/ms2131-1440p-firmware](https://github.com/danilobreda/ms2131-1440p-firmware), which also found the way to
 real 1440p: `patch_1440p.py` is based on its method, genlock and assembler (MIT).
+The HDMI OUT slot for the HDR InfoFrame, which `--hdr` uses, comes from the notes of
+[libre213x](https://github.com/libre213x/libre213x); none of its code is used.
 
 No vendor firmware is included. Use your own backup.
