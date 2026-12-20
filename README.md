@@ -220,7 +220,7 @@ Also open:
 - Find out why the output slips every 61.44 seconds in an Xbox recording (about two thirds of the torn frames that
   are left). Not Bluetooth and not the genlock: it stayed with Bluetooth off and with the genlock inactive
 - Follow up on the reports upstream: [ms213x_flash#4](https://github.com/steve-m/ms213x_flash/issues/4) (serial
-  number lost on write, failed erase and verify reported as success) and
+  number lost on write, failed erase reported as success; the verify part is fixed upstream) and
   [ms2131-1440p-firmware#1](https://github.com/danilobreda/ms2131-1440p-firmware/issues/1) (column filter, shorter
   lines, when to write corrections)
 
