@@ -292,7 +292,7 @@ def emit_genlock(a):
     mov_dptr(a, 0xF620)
     a.emit(0x74, 0x01, 0xF0)                                # apply, and set the flag for the next frame start
     a.emit(("ajmp", "DONE"))
-    a.label("LOG")                                          # a = code: 1 early once (ignored), 2 corrected, 3 no input;
+    a.label("LOG")                                          # a = code: 1 big error ignored once (early ones only), 2 corrected, 3 no input;
     a.emit(0xFE, 0x24, (S_LOGI & 0xFF), 0xF5, 0x82)         # dptr points into G..G+0xff at every call
     a.emit(0xE0, 0x04, 0x60, 0x01, 0xF0)                    # count it at G+10+code, at most 255
     mov_dptr(a, S_FRAME)

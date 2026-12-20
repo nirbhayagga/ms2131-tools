@@ -128,8 +128,9 @@ The routine counts main-loop passes (about 117 per input frame at 60 Hz, tracked
 
 - Input frame: bit 18 of `0xef80` (AVI InfoFrame received) is set. The routine then clears it through `0xef88`. Like all
   words at `0xe000`-`0xefff`, it has to be read from its first byte on, which latches the other three. With an Xbox the
-  flag came once per input frame, within 1/256 of a frame of the step of the frame counter at `0xe346`. Versions before
-  2026-12-12 used that counter, but it does not wrap: it stops at `0xffff`, after about 18 minutes at 60 Hz. The factory
+  flag came once per input frame, within 1/256 of a frame of the step of the frame counter at `0xe346`. Development
+  versions between v0.1.1 and v0.2.0 used that counter (no release did), but it does not wrap: it stops at `0xffff`,
+  after about 18 minutes at 60 Hz. The factory
   firmware never tests this flag, but clears all of them in its 20 ms job (below). The routine copes with a lost flag:
   the position is taken modulo one frame. A DVI source sends no InfoFrame, so the genlock does not work with it.
 - Output frame start: `0xf620` bit 0 clears. The routine writes the length of the next frame right then, while the line
@@ -176,7 +177,7 @@ With longer lines instead of more lines, every part of the output frame takes 1.
 input, so the target phase stays the same. A pass is about 5.4 lines then, so big corrections use 5 lines per pass.
 
 **Log.** `0x5c40`-`0x5cff` holds the last 48 events, 4 bytes each: output frame number (little-endian), error in
-passes (signed, + = late) and a code: 1 = early error seen once and ignored, 2 = big error corrected, 3 = no input frame
+passes (signed, + = late) and a code: 1 = big error seen once and ignored (since v0.2.0 only early ones), 2 = big error corrected, 3 = no input frame
 for 255 passes. `0x5c0b`-`0x5c0d` count the codes (up to 255), `0x5c0a` points to the next entry and `0x5c08` counts output
 frames (`0x5c06` up to v6, which has `a7` instead of `a8` at `0x5c00`).
 `./patch_1440p.py log` prints it. Read it after a capture and before the next one, because setting up 1440p clears

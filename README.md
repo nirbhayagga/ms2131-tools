@@ -194,18 +194,17 @@ python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator
 
 ## Roadmap
 
-Next version of the 1440p firmware (v7), for cards that stay on the factory firmware.
-[open-ms2130](#open-firmware) already handles full-range RGB (item 4):
+The 1440p firmware in v0.2.0 (called v7 in the notes), for cards that stay on the factory firmware, has: 480 bytes
+freed by clearing RAM with a loop at start-up instead of storing the zeros, correct colours for full-range (PC) RGB,
+HDR monitors on HDMI OUT (`--hdr`), and 1440p from 50 Hz sources at 25 fps. Each was tested on a card.
 
-1. Done: 480 bytes freed, by clearing RAM with a loop at start-up instead of storing the zeros.
-2. Sound: fewer clicks in the USB sound, by tuning the card's 48 kHz clock to the computer's.
-3. Sound: less hiss on the 3.5 mm output, by lowering the output gain instead of the level before it.
-4. Correct colours for full-range (PC) RGB: done, tested on a card with full- and limited-range input.
-5. HDR monitors on HDMI OUT (`--hdr`): done, tested on a card.
-6. 1440p from 50 Hz sources, at 25 fps: done, tested on a card.
+Not done yet:
 
-The freed bytes are now used up (3 left with `--hdr`, none in the main routine), so further items need room found
-elsewhere first.
+1. Sound: fewer clicks in the USB sound, by tuning the card's 48 kHz clock to the computer's.
+2. Sound: less hiss on the 3.5 mm output, by lowering the output gain instead of the level before it.
+
+The freed bytes are used up (3 left with `--hdr`, none in the main routine), so both need room found elsewhere first.
+[open-ms2130](#open-firmware) has a level setting for the 3.5 mm output in the works.
 
 Later, if there is room:
 
@@ -216,7 +215,8 @@ Also open:
 
 - Real 1440p for other firmware builds. This needs someone with a card on that build to help test; open an issue if
   that is you
-- Find out what caused the 46 corrections in the first 10-minute capture with the Xbox
+- Find out why the output slips every 61.4 seconds in an Xbox recording (about two thirds of the torn frames that
+  are left)
 - Follow up on the reports upstream: [ms213x_flash#4](https://github.com/steve-m/ms213x_flash/issues/4) (serial
   number lost on write, failed erase and verify reported as success) and
   [ms2131-1440p-firmware#1](https://github.com/danilobreda/ms2131-1440p-firmware/issues/1) (column filter, shorter
