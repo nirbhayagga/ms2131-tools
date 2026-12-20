@@ -115,6 +115,8 @@ that for uncompressed (YUYV) video:
 
 It only accepts firmware build `Mar 05 2025` (`./ms2131.py info original.bin` shows yours). Set the source to
 2560x1440 at 60 Hz and turn variable refresh rate off. A 50 Hz source is captured at 25 fps. All other modes, and MJPEG, use the factory settings.
+On a console, also turn off the options that let video apps change the output mode (on an Xbox: Allow 24Hz and
+Allow 50Hz): when a film starts, the console switches to 1080p and the capture becomes the factory's upscaled picture.
 
 Results on one card (board `MS2131_V1.2_20230416`), with a laptop on Linux as the recorder:
 
@@ -215,8 +217,8 @@ Also open:
 
 - Real 1440p for other firmware builds. This needs someone with a card on that build to help test; open an issue if
   that is you
-- Find out why the output slips every 61.4 seconds in an Xbox recording (about two thirds of the torn frames that
-  are left)
+- Find out why the output slips every 61.44 seconds in an Xbox recording (about two thirds of the torn frames that
+  are left). Not Bluetooth and not the genlock: it stayed with Bluetooth off and with the genlock inactive
 - Follow up on the reports upstream: [ms213x_flash#4](https://github.com/steve-m/ms213x_flash/issues/4) (serial
   number lost on write, failed erase and verify reported as success) and
   [ms2131-1440p-firmware#1](https://github.com/danilobreda/ms2131-1440p-firmware/issues/1) (column filter, shorter
