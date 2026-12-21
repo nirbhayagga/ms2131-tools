@@ -105,7 +105,8 @@ tone leaks in, and the time of every gap (10 ms or longer) and click. It ends wi
 ## Real 1440p at 30 fps
 
 The factory firmware offers 2560x1440, but stores every picture as 1920x1080 and enlarges it. `patch_1440p.py` changes
-that for uncompressed (YUYV) video:
+that for uncompressed (YUYV) video. It is for cards that stay on the `Mar 05 2025` factory firmware, and it is complete:
+from now on it only gets fixes. For new setups, [open-ms2130](#open-firmware) is the better choice.
 
 ```
 ./patch_1440p.py new.bin new-1440p.bin
@@ -165,9 +166,10 @@ DisplayHDR 400 monitor; at 2560x1440 60 Hz the card's 300 MHz limit keeps it to 
 ## Open firmware
 
 [open-ms2130](https://github.com/columna1/open-ms2130) is a replacement firmware written from scratch (MIT), and it
-also builds for the MS2131 (`make BOARD=ms2131`, experimental, tested on one card so far). Among other things it
+also builds for the MS2131 (`make BOARD=ms2131`, experimental, tested on two cards so far). Among other things it
 captures 2560x1440 1:1 at 30, 25, 20 and 15 fps, converts full-range RGB correctly, passes the monitor's EDID on
-through HDMI OUT, and changes its settings live with `open-ms2130-ctl`. Its README lists what is tested.
+through HDMI OUT, has a level setting for the 3.5 mm output, and changes its settings live with `open-ms2130-ctl`. It
+doesn't depend on the factory build your card came with. Its README lists what is tested.
 
 These tools work with it:
 
@@ -196,24 +198,13 @@ python3 tests/test_1440p.py            # the 1440p code in a small 8051 emulator
 
 ## Roadmap
 
-The 1440p firmware in v0.2.0 (called v7 in the notes), for cards that stay on the factory firmware, has: 480 bytes
+The 1440p patch is complete and only gets fixes now. The version in v0.2.0 (called v7 in the notes) has: 480 bytes
 freed by clearing RAM with a loop at start-up instead of storing the zeros, correct colours for full-range (PC) RGB,
-HDR monitors on HDMI OUT (`--hdr`), and 1440p from 50 Hz sources at 25 fps. Each was tested on a card.
+HDR monitors on HDMI OUT (`--hdr`), and 1440p from 50 Hz sources at 25 fps. Each was tested on a card. The freed bytes
+are used up (3 left with `--hdr`), so new firmware features go into [open-ms2130](#open-firmware) instead. The backup,
+`doctor` and sound tools here work with both.
 
-Not done yet:
-
-1. Sound: fewer clicks in the USB sound, by tuning the card's 48 kHz clock to the computer's.
-2. Sound: less hiss on the 3.5 mm output, by lowering the output gain instead of the level before it.
-
-The freed bytes are used up (3 left with `--hdr`, none in the main routine), so both need room found elsewhere first.
-[open-ms2130](#open-firmware) has a level setting for the 3.5 mm output in the works.
-
-Later, if there is room:
-
-- Lower delay at 1080p60, with a single frame buffer as in [lowlat-capture](https://github.com/eumarcodev/lowlat-capture)
-- Detect copy protection (HDCP), recover from a weak HDMI signal, and show 1080i at full height
-
-Also open:
+Still open:
 
 - Real 1440p for other firmware builds. This needs someone with a card on that build to help test; open an issue if
   that is you
